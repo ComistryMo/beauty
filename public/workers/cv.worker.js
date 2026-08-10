@@ -1,0 +1,475 @@
+/*
+ * Classic Worker is intentional. @mediapipe/tasks-vision 1.0.1 cannot reliably
+ * bootstrap its ModuleFactory from a Vite module Worker. The self-hosted IIFE
+ * bundle exposes `Vision` and keeps Face/Hand inference off the main thread.
+ */
+
+// Worker responses do not inherit a document's meta-delivered CSP. Enforce the
+// project's local-only data boundary inside the Worker as well: models/WASM may
+// be fetched from this deployment origin, while optional SDK telemetry and any
+// other off-origin fetch are answered locally without reaching the network.
+const nativeFetch = self.fetch.bind(self);
+self.fetch = (input, init) => {
+  const rawUrl = input instanceof Request ? input.url : String(input);
+  const resolved = new URL(rawUrl, self.location.href);
+  if (resolved.origin !== self.location.origin) {
+    return Promise.resolve(new Response(null, { status: 204, statusText: "Blocked by local-only policy" }));
+  }
+  return nativeFetch(input, init);
+};
+
+importScripts("../assets/mediapipe/vision_bundle.js");
+
+const PACKAGE_VERSION = "1.0.1";
+let activeSessionId = "";
+let fileset;
+let faceLandmarker;
+let handLandmarker;
+let faceDelegate = "CPU";
+let handDelegate = "CPU";
+let faceModelUrl = "";
+let handModelUrl = "";
+let handsEnabled = false;
+let quality = "preferred";
+let scheduleSlot = 0;
+let consecutiveMissingFaces = 0;
+let lastLuminanceAt = -Infinity;
+let lastMetricsAt = performance.now();
+let faceLatencies = [];
+let handLatencies = [];
+let faceCalls = 0;
+let handCalls = 0;
+let handSuppressedByMissingFace = false;
+let disposed = false;
+let lastFaceTimestamp = -1;
+let lastHandTimestamp = -1;
+let luminanceCanvas;
+
+function safeMessage(error) {
+  if (error instanceof Error) return error.message.slice(0, 240);
+  return String(error).slice(0, 240);
+}
+
+function postError(code, recoverable, error) {
+  self.postMessage({
+    type: "ERROR",
+    sessionId: activeSessionId,
+    code,
+    recoverable,
+    message: safeMessage(error)
+  });
+}
+
+function percentile95(values) {
+  if (!values.length) return undefined;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
+}
+
+function emitMetricsIfDue() {
+  const now = performance.now();
+  // Two consecutive 2.5 s windows implement the documented 5 s degradation
+  // trigger without reacting to a single transient spike.
+  if (now - lastMetricsAt < 2500) return;
+  self.postMessage({
+    type: "PERF_METRICS",
+    sessionId: activeSessionId,
+    metrics: {
+      windowMs: now - lastMetricsAt,
+      faceCalls,
+      handCalls,
+      handsExpected:
+        handsEnabled &&
+        Boolean(handLandmarker) &&
+        quality === "preferred" &&
+        !handSuppressedByMissingFace,
+      faceLatencyP95Ms: percentile95(faceLatencies),
+      handLatencyP95Ms: percentile95(handLatencies),
+      inputFramesSkipped: 0
+    }
+  });
+  lastMetricsAt = now;
+  faceLatencies = [];
+  handLatencies = [];
+  faceCalls = 0;
+  handCalls = 0;
+  handSuppressedByMissingFace = false;
+}
+
+function pack(points) {
+  const output = new Float32Array(points.length * 3);
+  for (let index = 0; index < points.length; index += 1) {
+    output[index * 3] = points[index].x;
+    output[index * 3 + 1] = points[index].y;
+    output[index * 3 + 2] = points[index].z || 0;
+  }
+  return output;
+}
+
+function faceBounds(points) {
+  if (!points.length) return undefined;
+  // Landmarks may legitimately extend beyond [0, 1] when a face is partly
+  // outside the frame. Infinity sentinels preserve that fact so preflight can
+  // correctly ask the user to move back instead of clipping the bounds.
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const point of points) {
+    minX = Math.min(minX, point.x);
+    minY = Math.min(minY, point.y);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+function calculateLuminance(frame, capturedAtMs) {
+  if (capturedAtMs - lastLuminanceAt < 1000 || typeof OffscreenCanvas === "undefined") return undefined;
+  lastLuminanceAt = capturedAtMs;
+  try {
+    const width = 64;
+    const height = 36;
+    luminanceCanvas ||= new OffscreenCanvas(width, height);
+    const context = luminanceCanvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return undefined;
+    context.drawImage(frame, 0, 0, width, height);
+    const pixels = context.getImageData(0, 0, width, height).data;
+    let sum = 0;
+    let centerSum = 0;
+    let centerCount = 0;
+    let outerSum = 0;
+    let outerCount = 0;
+    let dark = 0;
+    let bright = 0;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const offset = (y * width + x) * 4;
+        const value = (0.2126 * pixels[offset] + 0.7152 * pixels[offset + 1] + 0.0722 * pixels[offset + 2]) / 255;
+        sum += value;
+        if (value < 0.08) dark += 1;
+        if (value > 0.95) bright += 1;
+        const center = x >= width * 0.25 && x <= width * 0.75 && y >= height * 0.2 && y <= height * 0.85;
+        if (center) {
+          centerSum += value;
+          centerCount += 1;
+        } else {
+          outerSum += value;
+          outerCount += 1;
+        }
+      }
+    }
+    const count = width * height;
+    return {
+      mean: sum / count,
+      darkFraction: dark / count,
+      brightFraction: bright / count,
+      centerMean: centerSum / Math.max(1, centerCount),
+      outerMean: outerSum / Math.max(1, outerCount)
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function createFace(selectedDelegate) {
+  const options = {
+    baseOptions: {
+      modelAssetPath: faceModelUrl,
+      delegate: selectedDelegate
+    },
+    runningMode: "VIDEO",
+    canvas: new OffscreenCanvas(1, 1),
+    numFaces: 1,
+    minFaceDetectionConfidence: 0.5,
+    minFacePresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+    outputFaceBlendshapes: false,
+    outputFacialTransformationMatrixes: false
+  };
+  return Vision.FaceLandmarker.createFromOptions(fileset, options);
+}
+
+async function initializeFace(preferGpu) {
+  const delegates = preferGpu ? ["GPU", "CPU"] : ["CPU"];
+  let lastError;
+  for (const selectedDelegate of delegates) {
+    try {
+      faceLandmarker?.close();
+    } catch {}
+    try {
+      faceLandmarker = await createFace(selectedDelegate);
+      faceDelegate = selectedDelegate;
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function initializeHand() {
+  if (handLandmarker) return;
+  const delegates = faceDelegate === "GPU" ? ["GPU", "CPU"] : ["CPU"];
+  let lastError;
+  for (const selectedDelegate of delegates) {
+    try {
+      handLandmarker?.close();
+    } catch {}
+    try {
+      handLandmarker = await Vision.HandLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: handModelUrl, delegate: selectedDelegate },
+        runningMode: "VIDEO",
+        canvas: new OffscreenCanvas(1, 1),
+        numHands: 1,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+      handDelegate = selectedDelegate;
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function initialize(message) {
+  activeSessionId = message.sessionId;
+  disposed = false;
+  quality = message.quality;
+  faceModelUrl = message.faceModelUrl;
+  handModelUrl = message.handModelUrl;
+  scheduleSlot = 0;
+  consecutiveMissingFaces = 0;
+  lastFaceTimestamp = -1;
+  lastHandTimestamp = -1;
+  lastLuminanceAt = -Infinity;
+  lastMetricsAt = performance.now();
+  faceLatencies = [];
+  handLatencies = [];
+  faceCalls = 0;
+  handCalls = 0;
+  handSuppressedByMissingFace = false;
+  if (typeof OffscreenCanvas === "undefined") {
+    postError("WASM_LOAD_FAILED", false, "OffscreenCanvas is unavailable");
+    return;
+  }
+  try {
+    fileset = await Vision.FilesetResolver.forVisionTasks(message.wasmRootUrl);
+  } catch (error) {
+    postError("WASM_LOAD_FAILED", false, error);
+    return;
+  }
+  try {
+    await initializeFace(message.preferGpu);
+    // Model bootstrap time is not runtime throughput. Start the first metrics
+    // window only after Face inference is actually ready.
+    lastMetricsAt = performance.now();
+    faceLatencies = [];
+    handLatencies = [];
+    faceCalls = 0;
+    handCalls = 0;
+    self.postMessage({
+      type: "READY",
+      sessionId: activeSessionId,
+      component: "face",
+      delegate: faceDelegate,
+      packageVersion: PACKAGE_VERSION
+    });
+  } catch (error) {
+    postError("FACE_MODEL_INIT_FAILED", false, error);
+  }
+}
+
+function selectTask() {
+  if (!handsEnabled || !handLandmarker || quality !== "preferred") return "face";
+  if (consecutiveMissingFaces >= 2) {
+    // Hand is intentionally suppressed while the face is absent. Do not let
+    // the main-thread performance governor interpret that product rule as a
+    // device failing the 6 Hz Hand throughput target.
+    handSuppressedByMissingFace = true;
+    return "face";
+  }
+  const task = scheduleSlot % 4 === 3 ? "hand" : "face";
+  scheduleSlot += 1;
+  return task;
+}
+
+function processFace(message, luminance) {
+  const start = performance.now();
+  const timestamp = Math.max(message.capturedAtMs, lastFaceTimestamp + 0.001);
+  lastFaceTimestamp = timestamp;
+  const detected = faceLandmarker.detectForVideo(message.frame, timestamp);
+  const duration = performance.now() - start;
+  const points = detected.faceLandmarks?.[0] || [];
+  consecutiveMissingFaces = points.length ? 0 : consecutiveMissingFaces + 1;
+  const landmarks = points.length ? pack(points) : undefined;
+  const result = {
+    sessionId: activeSessionId,
+    seq: message.seq,
+    capturedAtMs: message.capturedAtMs,
+    completedAtMs: performance.now(),
+    sourceWidth: message.frame.width,
+    sourceHeight: message.frame.height,
+    taskRan: "face",
+    face: {
+      found: Boolean(points.length),
+      landmarks,
+      boundingBox: points.length ? faceBounds(points) : undefined
+    },
+    luminance,
+    delegate: faceDelegate,
+    inferenceMs: duration
+  };
+  faceCalls += 1;
+  faceLatencies.push(result.completedAtMs - message.capturedAtMs);
+  const transfers = landmarks ? [landmarks.buffer] : [];
+  self.postMessage({ type: "VISION_RESULT", sessionId: activeSessionId, result }, transfers);
+}
+
+function processHand(message, luminance) {
+  const start = performance.now();
+  const timestamp = Math.max(message.capturedAtMs, lastHandTimestamp + 0.001);
+  lastHandTimestamp = timestamp;
+  const detected = handLandmarker.detectForVideo(message.frame, timestamp);
+  const duration = performance.now() - start;
+  const points = detected.landmarks?.[0] || [];
+  const landmarks = points.length ? pack(points) : undefined;
+  const category = detected.handedness?.[0]?.[0];
+  const handedness =
+    category?.categoryName === "Left" || category?.categoryName === "Right"
+      ? category.categoryName
+      : "Unknown";
+  const result = {
+    sessionId: activeSessionId,
+    seq: message.seq,
+    capturedAtMs: message.capturedAtMs,
+    completedAtMs: performance.now(),
+    sourceWidth: message.frame.width,
+    sourceHeight: message.frame.height,
+    taskRan: "hand",
+    hand: landmarks
+      ? {
+          landmarks,
+          handedness,
+          handednessScore: category?.score
+        }
+      : undefined,
+    luminance,
+    delegate: handDelegate,
+    inferenceMs: duration
+  };
+  handCalls += 1;
+  handLatencies.push(result.completedAtMs - message.capturedAtMs);
+  const transfers = landmarks ? [landmarks.buffer] : [];
+  self.postMessage({ type: "VISION_RESULT", sessionId: activeSessionId, result }, transfers);
+}
+
+function processFrame(message) {
+  if (disposed || message.sessionId !== activeSessionId || !faceLandmarker) {
+    message.frame.close();
+    return;
+  }
+  let task = "face";
+  try {
+    const luminance = calculateLuminance(message.frame, message.capturedAtMs);
+    task = selectTask();
+    if (task === "hand") processHand(message, luminance);
+    else processFace(message, luminance);
+    emitMetricsIfDue();
+  } catch (error) {
+    postError(task === "hand" ? "HAND_INFERENCE_FAILED" : "FACE_INFERENCE_FAILED", true, error);
+  } finally {
+    message.frame.close();
+  }
+}
+
+function dispose() {
+  disposed = true;
+  handsEnabled = false;
+  try {
+    handLandmarker?.close();
+  } catch {}
+  try {
+    faceLandmarker?.close();
+  } catch {}
+  handLandmarker = undefined;
+  faceLandmarker = undefined;
+  fileset = undefined;
+  luminanceCanvas = undefined;
+}
+
+async function handleMessage(message) {
+  try {
+    switch (message.type) {
+      case "INIT":
+        dispose();
+        await initialize(message);
+        break;
+      case "PROCESS_FRAME":
+        processFrame(message);
+        break;
+      case "ENABLE_HANDS":
+        if (message.sessionId !== activeSessionId) return;
+        handsEnabled = message.enabled;
+        if (handsEnabled && !handLandmarker) {
+          try {
+            await initializeHand();
+            self.postMessage({
+              type: "READY",
+              sessionId: activeSessionId,
+              component: "hand",
+              delegate: handDelegate,
+              packageVersion: PACKAGE_VERSION
+            });
+            // Lazy Hand initialization serializes the Worker and can take
+            // seconds. Exclude that one-time setup pause from effective Hz.
+            lastMetricsAt = performance.now();
+            faceLatencies = [];
+            handLatencies = [];
+            faceCalls = 0;
+            handCalls = 0;
+            handSuppressedByMissingFace = false;
+          } catch (error) {
+            handsEnabled = false;
+            postError("HAND_MODEL_INIT_FAILED", true, error);
+          }
+        }
+        break;
+      case "SET_QUALITY":
+        if (message.sessionId === activeSessionId) {
+          quality = message.quality;
+          if (quality !== "preferred" && handLandmarker) {
+            // Quality only degrades during a session. Release the Hand model
+            // and its GPU/CPU buffers instead of retaining roughly 8 MB of
+            // model data after hand inference has been permanently disabled.
+            try {
+              handLandmarker.close();
+            } catch {}
+            handLandmarker = undefined;
+            handsEnabled = false;
+            scheduleSlot = 0;
+          }
+        }
+        break;
+      case "DISPOSE":
+        if (message.sessionId === activeSessionId) dispose();
+        break;
+      default:
+        postError("INTERNAL_STATE_ERROR", true, "Unknown worker message");
+    }
+  } catch (error) {
+    postError("INTERNAL_STATE_ERROR", false, error);
+  }
+}
+
+// Serialize initialization, inference and disposal. In particular, lazy Hand
+// initialization must never overlap a Face inference call in the same Worker.
+let operation = Promise.resolve();
+self.onmessage = (event) => {
+  operation = operation
+    .then(() => handleMessage(event.data))
+    .catch((error) => postError("INTERNAL_STATE_ERROR", false, error));
+};

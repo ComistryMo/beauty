@@ -1,0 +1,194 @@
+# 无界妆伴
+
+“无界妆伴”是一个面向银龄化妆新手，以及轻中度低视力、手部操作不便用户的实时化妆指导网页原型。它的重点不是生成一张“妆后照片”，而是用大字步骤、持续字幕、语音播报和相机引导层，告诉用户当前做什么、建议操作哪里，以及下一步是什么。
+
+当前为比赛 P0 原型，不是医疗器械、皮肤诊断工具或专业化妆服务。教程内容仍处于专家复审阶段；界面中的建议不能替代专业意见，也不应被表述为“专家已审核”。设计依据见 [详细设计文档](./无界妆伴_详细设计文档.md)。
+
+## 当前范围
+
+- 主动同意后才请求摄像头，并提供不启用摄像头的静态教程路径。
+- 设备、光线、人脸入框和姿态预检；提示是建议性的，用户可以继续。
+- 一套“银龄自然气色妆”：准备与安全、轻薄底妆、自然眉、膏状腮红、唇妆和最终复盘。
+- Face Landmarker 单人脸 478 关键点；需要目标区域或免触控导航时，按需运行 Hand Landmarker 的 21 个手部关键点。
+- 眉、腮红和唇部 Canvas 引导区；状态和提示同时用可访问 DOM 文本表达。
+- 大按钮、键盘流程、持续字幕，以及浏览器本地中文语音可用时的 TTS。
+- 可在指导中随时关闭的“画面角落伸直至少三根手指并保持约 1.2 秒”张掌代理手势；按钮和键盘始终保留。
+- 退出、完成、路由离开或异常清理摄像头轨道和视觉 Worker。
+
+首版明确不包含皮肤疾病或瑕疵诊断、年龄/性别/身份推断、肤色或粉底色号判断、美丑或妆效评分、登录、云端历史、语音识别、Three.js 虚拟试妆和硬件智能镜。
+
+## 本地运行
+
+### 环境
+
+- Node.js 22.12 或更高版本
+- npm 10 或兼容版本
+- 首选当前 Chrome Stable 桌面版或平板模式
+- 摄像头功能需要安全上下文；`http://localhost` 可用于本地开发，远程部署应使用 HTTPS
+
+### 启动开发服务器
+
+```powershell
+npm ci
+npm run dev
+```
+
+打开终端显示的本地地址，默认为 `http://localhost:4173`。项目固定使用 4173，是为了避开部分 Windows/Hyper-V 环境可能保留的 5173 端口；首次进入实时模式时，浏览器会请求摄像头权限，选择静态教程则不会请求权限。
+
+## 在手机上使用
+
+移动端界面支持竖屏和横屏：竖屏指导时镜面会停留在页面顶部，横屏且空间足够时使用“镜面 + 步骤”双栏。视频使用前置摄像头、内嵌播放，并在旋转屏幕后重新计算叠加层。建议使用手机支架，并优先横屏完成实时指导。
+
+### 跨网络的 iPhone 与 Android 队内测试（推荐）
+
+当手机不在电脑所在局域网，或队友在异地时，推荐使用 Tailscale Serve 提供仅队内可访问的 HTTPS 地址：
+
+1. 在电脑、iPhone 和队友的 Android 上安装 Tailscale；Windows 可以在 PowerShell 运行：
+
+```powershell
+winget install --id Tailscale.Tailscale --exact --accept-source-agreements --accept-package-agreements
+```
+
+   安装后建议重新打开 PowerShell。若不想重开，可在当前窗口执行 `$env:Path += ";C:\Program Files\Tailscale"`。共享脚本也会自动检查 `C:\Program Files\Tailscale\tailscale.exe`，因此即使当前终端尚未刷新 `PATH` 也能继续。每个人使用自己的账号，由 tailnet 管理员邀请队友加入。
+2. 确认三台设备都已连接到同一个 tailnet。在 Tailscale 管理后台进入 `DNS`：确认 MagicDNS 已开启，并在 `HTTPS Certificates` 下选择 `Enable HTTPS`。启用证书会将设备完整域名写入公开的证书透明度日志；若设备名包含敏感信息，应先修改设备名。
+3. 在项目目录运行：
+
+```powershell
+npm run share:team
+```
+
+该命令会先生成最新 `dist`，并自动移除仅供本地调试的 source map，避免向测试手机发送或暴露约 1 MB 的 TypeScript 源码映射；随后在电脑回环地址 `127.0.0.1:4175` 启动生产预览，再让 Tailscale Serve 代理这个本地端口。它不直接让 Tailscale 读取文件夹，因此 Windows 普通用户终端即可运行，不需要管理员权限。第一次使用时，Tailscale 可能打开网页要求为 tailnet 启用 HTTPS；按其提示完成后，终端会显示类似下面的队内地址：
+
+```text
+https://你的电脑名.你的-tailnet.ts.net
+```
+
+4. 你的 iPhone 使用 Safari、队友的 Android 使用 Chrome 打开该 HTTPS 地址。两台手机可以位于不同 Wi-Fi 或移动网络。
+5. 测试结束后回到电脑终端按 `Ctrl+C`；本项目使用前台 Serve，不会在终端关闭后继续共享。不要把 `tailscale serve` 改成公开互联网使用的 `tailscale funnel`。
+
+Tailscale 只负责传输网页、模型和 WASM 静态资源；摄像头帧和人脸/手部关键点仍在各自手机浏览器内存中处理。若团队不希望安装组网应用，则需要另行部署一个受控的 HTTPS 静态站点。
+
+### 只检查手机界面或使用无相机教程
+
+1. 让电脑和手机连接同一 Wi-Fi，在电脑运行 `npm run dev`。
+2. 在 PowerShell 运行 `ipconfig`，找到当前网卡的 IPv4 地址，例如 `192.168.1.20`。
+3. 在手机系统 Chrome 或 Safari 打开 `http://192.168.1.20:4173`；如果 Windows 防火墙询问，只按实际需要允许“专用网络”。
+
+普通局域网 HTTP 地址不是手机浏览器认可的安全上下文，因此这条路径只能可靠使用无相机教程。应用会在首页直接说明原因并禁用实时镜面按钮，不会反复弹出无效权限请求。
+
+### 使用手机前摄完成实时指导（推荐）
+
+执行 `npm run build`，将完整的 `dist` 目录部署到支持 HTTPS 的静态站点，再用手机系统浏览器打开该 HTTPS 地址。部署时应保留目录结构，并确认 `.wasm`、`.task`、Worker 和 JavaScript 文件均能同源返回；不建议通过微信、QQ 等内置浏览器运行比赛演示。
+
+打开后按以下顺序操作：
+
+1. 确认首页显示“当前连接可以申请前置摄像头”。
+2. 点击“同意并开启镜子”，在系统弹窗中允许摄像头。
+3. 将整张脸保持在画面内；光线、距离或姿态建议不会阻止手动继续。
+4. 需要时旋转为横屏；不要在指导过程中锁屏或切换到其他应用。
+5. 完成或退出后确认系统摄像头指示熄灭。
+
+相机帧和人脸/手部关键点仍只在手机浏览器内存中处理；HTTPS 托管站点只负责发送应用、模型和 WASM 静态文件。
+
+### Android 本机调试备选
+
+已安装 Android Platform Tools 且开启 USB 调试时，可以连接手机后执行：
+
+```powershell
+adb devices
+adb reverse tcp:4173 tcp:4173
+```
+
+保持电脑上的 `npm run dev` 运行，然后在 Android Chrome 打开 `http://localhost:4173`。这里的 `localhost` 指手机自身并通过 USB 转发到电脑，适合本地调试实时摄像头；iPhone/iPad 不支持这条 ADB 路径，应使用 HTTPS 部署。
+
+### 构建、预览和测试
+
+```powershell
+npm run typecheck
+npm test
+npm run build
+npm run preview
+```
+
+端到端测试按产品基线配置为本机 Chrome Stable；先确认 Chrome 已安装，再运行：
+
+```powershell
+npm run test:e2e
+```
+
+如需在 CI 中使用 Playwright 自带 Chromium，请同时调整 `playwright.config.ts` 的浏览器通道并执行 `npx playwright install chromium`，避免以为安装了 Chromium 就会替代当前的 Chrome Stable 配置。
+
+这些命令通过不等于已经完成目标设备、真实银龄用户、屏幕阅读器或 WCAG 的全部人工验收。
+
+## 离线视觉资源
+
+运行时所需的 MediaPipe JavaScript、WASM 和两个模型都放在 `public/assets`，页面无需从 CDN 拉取它们。当前共 7 个文件，约 35.1 MB：
+
+- `public/assets/mediapipe/vision_bundle.js`
+- `public/assets/mediapipe/vision_wasm_internal.{js,wasm}`
+- `public/assets/mediapipe/vision_wasm_nosimd_internal.{js,wasm}`
+- `public/assets/models/face_landmarker.task`
+- `public/assets/models/hand_landmarker.task`
+
+版本、官方来源、字节数和完整 SHA-256 记录在 `public/assets-manifest.json`。每次替换依赖、模型、发布包或从其他机器复制项目后，都应运行：
+
+```powershell
+npm run verify:assets
+```
+
+校验失败时不要发布，也不要只修改清单来“适配”未知文件；应从清单记录的来源重新取得资源、审查版本差异，再有意识地更新清单。第三方归属和许可说明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+
+## 隐私边界
+
+当前架构将摄像头帧和 landmark 放在浏览器页面与视觉 Worker 的内存中处理；仓库没有用于上传影像、人脸特征或手部特征的业务后端接口，也不应将这些数据写入 LocalStorage、IndexedDB 或文件。模型和 WASM 请求来自部署站点的同源静态资源。页面 CSP 限制跨域连接，视觉 Worker 还在加载 MediaPipe 前安装同源 `fetch` 白名单，阻断 SDK 可能发起的可选站外遥测；端到端测试会让真实推理至少返回一帧，并断言整个流程没有站外请求。
+
+这是一项设计约束，不是独立隐私或合规认证。正式演示和每次发布前仍需：
+
+1. 从打开页面、授权、完整教程到退出，全程检查浏览器 Network、Application 和存储面板。
+2. 确认请求中没有图片、视频、Blob、Base64 或 landmark 序列，退出后没有相关持久化数据。
+3. 检查部署平台的访问日志、错误采集、反向代理和任何后来加入的第三方脚本。
+4. 复核届时的 [MediaPipe 隐私说明](https://github.com/google-ai-edge/mediapipe#privacy-notice)；上游说明可能涉及性能与使用指标。保留 Worker 出站拦截和真实推理网络测试，并在目标部署复核，不能只凭源码静态检查承诺“零遥测”。
+5. 依据实际部署地区、比赛要求和使用对象取得必要的知情同意。
+
+用户拒绝权限、没有摄像头、设备被占用或模型初始化失败时，应能进入无相机教程。退出实时模式后，可通过浏览器地址栏的站点设置撤回摄像头权限。
+
+## 浏览器与性能降级
+
+Chrome Stable 是首要支持环境，Safari 为次级目标；其他浏览器仅作尽力兼容。浏览器需要支持 `getUserMedia`、Web Worker、WebAssembly、Canvas、`createImageBitmap` 和必要的视频帧能力。硬件、驱动、浏览器节流、光线与设备温度都会影响结果，因此不承诺毫米级精度或固定帧率。
+
+运行压力过高时，预期按能力逐级降级：
+
+1. 关闭 Hand Landmarker，保留人脸引导和按钮导航。
+2. 降低推理频率与输入尺寸。
+3. 停止视觉推理，进入按钮/键盘控制的静态教程。
+
+“手势开关关闭”只关闭张掌导航；眉、腮红或唇妆步骤仍可能为区域提示按需使用手部检测。性能降级关闭 Hand 时，所有步骤仍可由用户主动确认并继续。
+
+## 常见问题
+
+### 摄像头没有弹出或无法开启
+
+- 确认使用 `localhost` 或 HTTPS，而不是普通远程 HTTP。
+- 在地址栏的站点权限中允许摄像头，并确认没有会议软件独占设备。
+- Windows 中检查“隐私和安全性 → 摄像头”的浏览器访问权限。
+- 仍然失败时使用无相机教程；不要为了绕过权限而降低浏览器安全设置。
+
+### 模型或 WASM 初始化失败
+
+- 先运行 `scripts/verify-assets.ps1`。
+- 在 Network 面板确认 `/assets/mediapipe/*`、`/assets/models/*` 返回 200，而不是 HTML 错误页。
+- 部署服务器应为 `.wasm` 返回 `application/wasm`，并允许同源 Worker 和模型请求。
+- 使用严格 CSP 时，至少需要按实际构建允许同源脚本/Worker；WASM 相关策略应在目标服务器验证后配置，不能直接照抄开发环境。
+
+### 有字幕但没有语音
+
+语音依赖系统提供的本地中文 `speechSynthesis` voice。没有本地中文 voice、浏览器限制自动播放或系统语音被禁用时，应用保留字幕并允许用户继续，不应把文本发送到云端语音服务作为静默回退。
+
+## 发布前最低检查
+
+- `npm ci`、类型检查、单元测试、生产构建和资源完整性校验全部通过。
+- 在目标 Chrome 设备完成至少 10 分钟连续运行，并记录 Face/Hand 频率、延迟和降级行为。
+- 覆盖权限拒绝、无设备、设备占用、暗光、背光、遮挡、眼镜、Worker 失败和无相机全流程。
+- 完成键盘、200%/400% 缩放、减少动效、NVDA/VoiceOver 与动态背景对比人工测试。
+- 专业人士对安全提示和教程措辞签字；未审核内容继续显示“待审核”，不得用于正式宣称。
+- 对所有示范图片、字体、音视频和新依赖更新许可证清单。

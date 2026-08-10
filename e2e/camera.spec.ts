@@ -1,0 +1,171 @@
+import { expect, test } from "@playwright/test";
+
+test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", async ({ page }) => {
+  test.setTimeout(90_000);
+
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 640;
+          canvas.height = 480;
+          const context = canvas.getContext("2d")!;
+          context.fillStyle = "#d9b29b";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.fillStyle = "#f1cfb7";
+          context.beginPath();
+          context.ellipse(320, 240, 102, 142, 0, 0, Math.PI * 2);
+          context.fill();
+          context.fillStyle = "#2b2024";
+          context.fillRect(270, 213, 18, 8);
+          context.fillRect(352, 213, 18, 8);
+          context.fillStyle = "#9f224e";
+          context.fillRect(294, 293, 52, 9);
+
+          (window as unknown as { __setTestCameraDark(): void }).__setTestCameraDark = () => {
+            context.fillStyle = "#080808";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+          };
+          const stream = canvas.captureStream(30);
+          // A static canvas may emit only its initial frame. Toggle one corner
+          // pixel so requestVideoFrameCallback keeps receiving camera frames.
+          let frameTick = 0;
+          const frameTimer = window.setInterval(() => {
+            context.fillStyle = frameTick++ % 2 ? "#d9b29b" : "#d8b19a";
+            context.fillRect(0, 0, 1, 1);
+          }, 33);
+          const track = stream.getVideoTracks()[0];
+          track.addEventListener("ended", () => window.clearInterval(frameTimer), { once: true });
+          (window as unknown as { __testCameraTrack: MediaStreamTrack }).__testCameraTrack = track;
+          return stream;
+        }
+      }
+    });
+  });
+
+  const offOriginRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
+  });
+
+  const faceModel = page.waitForResponse(
+    (response) => response.url().endsWith("/assets/models/face_landmarker.task") && response.ok(),
+    { timeout: 60_000 }
+  );
+  const wasm = page.waitForResponse(
+    (response) => response.url().includes("/assets/mediapipe/vision_wasm_") && response.url().endsWith(".wasm") && response.ok(),
+    { timeout: 60_000 }
+  );
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "同意并开启镜子" }).click();
+  await Promise.all([faceModel, wasm]);
+  const preflightHeading = page.getByRole("heading", { level: 1, name: "调整画面" });
+  await expect(preflightHeading).toBeVisible({ timeout: 60_000 });
+  await expect(preflightHeading).toBeFocused();
+  await expect(page.getByText(/摄像头使用中/)).toBeVisible();
+  // This copy is only produced after a frame has crossed the classic Worker,
+  // detectForVideo has returned, and the luminance payload reached React.
+  await expect(page.getByText("当前光线适合追踪。")).toBeVisible({ timeout: 30_000 });
+  const cameraVideo = page.getByLabel("前置摄像头实时镜面；视频左右镜像显示");
+  await expect
+    .poll(() =>
+      cameraVideo.evaluate((video: HTMLVideoElement) => ({
+        width: video.videoWidth,
+        height: video.videoHeight
+      }))
+    )
+    .toEqual({ width: 640, height: 480 });
+
+  await page.getByRole("button", { name: /继续$/ }).click();
+  const routineHeading = page.getByRole("heading", { level: 1, name: "银龄自然气色妆" });
+  await expect(routineHeading).toBeVisible();
+  await expect(routineHeading).toBeFocused();
+
+  const handModel = page.waitForResponse(
+    (response) => response.url().endsWith("/assets/models/hand_landmarker.task") && response.ok(),
+    { timeout: 60_000 }
+  );
+  await page.getByRole("checkbox", { name: /张掌进入下一步/ }).check();
+  await page.getByRole("button", { name: "开始六步教程" }).click();
+  await handModel;
+  await expect(page.getByRole("heading", { level: 1, name: /准备与安全/ })).toBeFocused();
+  await page.evaluate(() => (window as Window & { __setTestCameraDark(): void }).__setTestCameraDark());
+  await expect(page.getByText(/画面建议：.*按钮继续/)).toBeVisible({ timeout: 15_000 });
+  const guideGestureToggle = page.getByRole("checkbox", { name: /张掌进入下一步/ });
+  await guideGestureToggle.uncheck();
+  await expect(guideGestureToggle).not.toBeChecked();
+  await guideGestureToggle.check();
+  await expect(guideGestureToggle).toBeChecked();
+
+  await page.evaluate(() => {
+    const testWindow = window as Window & {
+      __captureCount: number;
+      __setTestHidden(hidden: boolean): void;
+    };
+    const nativeCreateImageBitmap = window.createImageBitmap;
+    testWindow.__captureCount = 0;
+    window.createImageBitmap = ((...args: unknown[]) => {
+      testWindow.__captureCount += 1;
+      return Reflect.apply(nativeCreateImageBitmap, window, args) as Promise<ImageBitmap>;
+    }) as typeof window.createImageBitmap;
+    let simulatedHidden = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => simulatedHidden
+    });
+    testWindow.__setTestHidden = (hidden: boolean) => {
+      simulatedHidden = hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+  });
+  await expect.poll(() => page.evaluate(() => (window as Window & { __captureCount: number }).__captureCount)).toBeGreaterThan(2);
+  await page.evaluate(() => (window as Window & { __setTestHidden(hidden: boolean): void }).__setTestHidden(true));
+  await page.waitForTimeout(300);
+  const hiddenCaptureCount = await page.evaluate(() => (window as Window & { __captureCount: number }).__captureCount);
+  await page.waitForTimeout(600);
+  await expect.poll(() => page.evaluate(() => (window as Window & { __captureCount: number }).__captureCount)).toBe(hiddenCaptureCount);
+  await page.evaluate(() => (window as Window & { __setTestHidden(hidden: boolean): void }).__setTestHidden(false));
+  await expect.poll(() => page.evaluate(() => (window as Window & { __captureCount: number }).__captureCount)).toBeGreaterThan(hiddenCaptureCount);
+  await page.getByRole("button", { name: /继续$/ }).click();
+  await expect(page.getByRole("heading", { level: 1, name: /准备与安全/ })).toBeFocused();
+
+  for (const name of ["准备好了", "底妆完成", "眉妆完成", "腮红完成", "唇妆完成"]) {
+    await page.getByRole("button", { name }).click();
+  }
+  await page.getByRole("button", { name: "完成并关闭摄像头" }).click();
+  await expect(page.getByRole("heading", { name: "今天的自然气色妆已完成" })).toBeVisible();
+
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __testCameraTrack: MediaStreamTrack }).__testCameraTrack
+            .readyState
+      )
+    )
+    .toBe("ended");
+  expect(offOriginRequests).toEqual([]);
+});
+
+test("拒绝摄像头权限时自动进入不阻断的无相机教程", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          throw new DOMException("Permission denied by test", "NotAllowedError");
+        }
+      }
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "同意并开启镜子" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "银龄自然气色妆" })).toBeVisible();
+  await expect(page.getByText(/摄像头权限未开启/)).toBeVisible();
+  await expect(page.getByText("无相机教程", { exact: true })).toBeVisible();
+});

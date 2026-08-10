@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-08-10",
+  "integrityAlgorithm": "SHA-256",
+  "assets": [
+    {
+      "id": "mediapipe-vision-bundle",
+      "path": "/assets/mediapipe/vision_bundle.js",
+      "bytes": 155465,
+      "sha256": "98DB72469FFB176F5E9F2687BE0F70783893ACA681F7789C34B872B0A764371A",
+      "source": "npm:@mediapipe/tasks-vision@1.0.1/vision_bundle.js",
+      "license": "Apache-2.0",
+      "purpose": "MediaPipe Tasks Vision 浏览器 IIFE 运行时"
+    },
+    {
+      "id": "mediapipe-vision-wasm-simd-loader",
+      "path": "/assets/mediapipe/vision_wasm_internal.js",
+      "bytes": 323377,
+      "sha256": "E170EE67DD4E16C1A6FCD8840A206687E5A59B22C20E4A902BC445B095454D73",
+      "source": "npm:@mediapipe/tasks-vision@1.0.1/wasm/vision_wasm_internal.js",
+      "license": "Apache-2.0",
+      "purpose": "支持 SIMD 的 WASM 加载器"
+    },
+    {
+      "id": "mediapipe-vision-wasm-simd-binary",
+      "path": "/assets/mediapipe/vision_wasm_internal.wasm",
+      "bytes": 11756954,
+      "sha256": "8DA277A733926EACD0474B8704B36742D6EC3231C57A860C5B889DFF8F1DF886",
+      "source": "npm:@mediapipe/tasks-vision@1.0.1/wasm/vision_wasm_internal.wasm",
+      "license": "Apache-2.0",
+      "purpose": "支持 SIMD 的视觉推理 WASM 二进制"
+    },
+    {
+      "id": "mediapipe-vision-wasm-nosimd-loader",
+      "path": "/assets/mediapipe/vision_wasm_nosimd_internal.js",
+      "bytes": 323180,
+      "sha256": "E81D715A3D42CC3373602EB2F7AFF795D164934DB680E32496B65DAB537F9658",
+      "source": "npm:@mediapipe/tasks-vision@1.0.1/wasm/vision_wasm_nosimd_internal.js",
+      "license": "Apache-2.0",
+      "purpose": "不支持 SIMD 时使用的 WASM 加载器"
+    },
+    {
+      "id": "mediapipe-vision-wasm-nosimd-binary",
+      "path": "/assets/mediapipe/vision_wasm_nosimd_internal.wasm",
+      "bytes": 10960242,
+      "sha256": "A28483CD42E74E855BF5EBDB6B40D9B66A5B49E35E95020BC97669E6822A3192",
+      "source": "npm:@mediapipe/tasks-vision@1.0.1/wasm/vision_wasm_nosimd_internal.wasm",
+      "license": "Apache-2.0",
+      "purpose": "不支持 SIMD 时使用的视觉推理 WASM 二进制"
+    },
+    {
+      "id": "mediapipe-face-landmarker-float16-v1",
+      "path": "/assets/models/face_landmarker.task",
+      "bytes": 3758596,
+      "sha256": "64184E229B263107BC2B804C6625DB1341FF2BB731874B0BCC2FE6544E0BC9FF",
+      "source": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      "license": "Apache-2.0",
+      "purpose": "单人脸 478 关键点检测模型"
+    },
+    {
+      "id": "mediapipe-hand-landmarker-float16-v1",
+      "path": "/assets/models/hand_landmarker.task",
+      "bytes": 7819105,
+      "sha256": "FBC2A30080C3C557093B5DDFC334698132EB341044CCEE322CCF8BCF3607CDE1",
+      "source": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      "license": "Apache-2.0",
+      "purpose": "单手 21 关键点检测模型"
+    }
+  ]
+}
