@@ -27,6 +27,7 @@ import type {
   PerfMetrics,
   PostPrecheckPhase,
   QualityLevel,
+  RoutineSpec,
   RuntimeTargetZone,
   SessionPhase,
   VisionFrameResult,
@@ -45,7 +46,6 @@ import { evaluatePreflight } from "./vision/preflight";
 import { LandmarkSmoother } from "./vision/smoothing";
 import { VisionWorkerClient } from "./vision/VisionWorkerClient";
 
-const LAST_GUIDED_INDEX = naturalGlowRoutine.steps.length - 2;
 const LIVE_PHASES = new Set<SessionPhase>([
   "precheck",
   "routineIntro",
@@ -67,6 +67,7 @@ const EMPTY_SNAPSHOT: VisionSnapshot = { sourceWidth: 640, sourceHeight: 360 };
 const EMPTY_SPEECH_STATUS: SpeechStatus = {
   supported: false,
   localChineseVoice: false,
+  voiceOptions: [],
   speaking: false,
   paused: false
 };
@@ -91,6 +92,7 @@ function postPrecheckPhaseFor(state: { phase: SessionPhase; afterPrecheckPhase?:
 
 export default function App() {
   const [state, dispatch] = useReducer(sessionReducer, undefined, () => createInitialSession());
+  const [activeRoutine, setActiveRoutine] = useState<RoutineSpec>(naturalGlowRoutine);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [snapshot, setSnapshot] = useState<VisionSnapshot>(EMPTY_SNAPSHOT);
   const [zones, setZones] = useState<RuntimeTargetZone[]>([]);
@@ -106,6 +108,8 @@ export default function App() {
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  const activeRoutineRef = useRef(activeRoutine);
+  activeRoutineRef.current = activeRoutine;
   const mountedRef = useRef(true);
   const activeSessionRef = useRef("");
   const snapshotRef = useRef<VisionSnapshot>(EMPTY_SNAPSHOT);
@@ -141,8 +145,8 @@ export default function App() {
   const enterFallbackRef = useRef<(reason: string) => void>(() => undefined);
 
   const displayPhase = state.phase === "exiting" ? state.resumePhase : state.phase;
-  const currentStep = naturalGlowRoutine.steps[
-    Math.min(state.currentStepIndex, naturalGlowRoutine.steps.length - 1)
+  const currentStep = activeRoutine.steps[
+    Math.min(state.currentStepIndex, activeRoutine.steps.length - 1)
   ];
   const preflight = useMemo(() => evaluatePreflight(snapshot), [snapshot]);
 
@@ -227,8 +231,9 @@ export default function App() {
       gestureRef.current = locked;
       setGesture(locked);
     }
-    if (current.currentStepIndex >= LAST_GUIDED_INDEX) setReviewComfort("yes");
-    dispatch({ type: "NEXT_STEP", lastGuidedIndex: LAST_GUIDED_INDEX });
+    const finalGuidedIndex = activeRoutineRef.current.steps.length - 2;
+    if (current.currentStepIndex >= finalGuidedIndex) setReviewComfort("yes");
+    dispatch({ type: "NEXT_STEP", lastGuidedIndex: finalGuidedIndex });
   }, []);
 
   const handleVisionResult = useCallback(
@@ -311,8 +316,9 @@ export default function App() {
       if (result.taskRan === "face") setSnapshot(next);
 
       const current = stateRef.current;
-      const step = naturalGlowRoutine.steps[
-        Math.min(current.currentStepIndex, naturalGlowRoutine.steps.length - 1)
+      const routine = activeRoutineRef.current;
+      const step = routine.steps[
+        Math.min(current.currentStepIndex, routine.steps.length - 1)
       ];
       let nextZones = zonesRef.current;
       if (result.taskRan === "face") {
@@ -663,6 +669,9 @@ export default function App() {
     const initialStatus = {
       supported: service.supported,
       localChineseVoice: service.hasLocalChineseVoice,
+      voiceOptions: service.voiceOptions,
+      selectedVoiceURI: service.selectedVoiceURI,
+      selectedVoiceName: service.voiceOptions.find((voice) => voice.voiceURI === service.selectedVoiceURI)?.name,
       speaking: false,
       paused: false
     };
@@ -846,7 +855,7 @@ export default function App() {
       key = `step:${currentStep.id}:${state.speechRate}`;
       text = currentStep.ttsText;
     } else if (state.phase === "review") {
-      const reviewStep = naturalGlowRoutine.steps[naturalGlowRoutine.steps.length - 1];
+      const reviewStep = activeRoutine.steps[activeRoutine.steps.length - 1];
       key = `review:${state.speechRate}`;
       text = reviewStep.ttsText;
     }
@@ -856,6 +865,7 @@ export default function App() {
   }, [
     currentStep.id,
     currentStep.ttsText,
+    activeRoutine,
     speechStatus.localChineseVoice,
     state.phase,
     state.speechRate,
@@ -1024,7 +1034,7 @@ export default function App() {
 
   const introPanel = (
     <RoutineIntroPanel
-      routine={naturalGlowRoutine}
+      routine={activeRoutine}
       mode={state.mode}
       state={state}
       notice={state.notice}
@@ -1033,6 +1043,7 @@ export default function App() {
       onExit={requestExit}
       onTts={setTts}
       onRate={setRate}
+      onVoice={(voiceURI) => speechRef.current?.selectVoice(voiceURI)}
       onGesture={setGestureEnabled}
       onFontScale={setFontScale}
     />
@@ -1040,7 +1051,7 @@ export default function App() {
 
   const guidePanel = (
     <GuidePanel
-      routine={naturalGlowRoutine}
+      routine={activeRoutine}
       step={currentStep}
       currentStepIndex={state.currentStepIndex}
       paused={displayPhase === "paused"}
@@ -1073,6 +1084,7 @@ export default function App() {
         onFontScale={setFontScale}
         fontScale={state.fontScale}
         cameraCapability={detectCameraCapability()}
+        onUseRoutine={setActiveRoutine}
       />
     );
   } else if (state.phase === "cameraStarting") {
@@ -1109,7 +1121,7 @@ export default function App() {
     } else if (displayPhase === "review") {
       panel = (
         <ReviewPanel
-          routine={naturalGlowRoutine}
+          routine={activeRoutine}
           comfort={reviewComfort}
           ttsEnabled={state.ttsEnabled}
           localVoice={speechStatus.localChineseVoice}
@@ -1151,16 +1163,16 @@ export default function App() {
   } else if (displayPhase === "routineIntro") {
     content = (
       <main className="fallback-page page-frame" id="main-content">
-        <StaticStage step={naturalGlowRoutine.steps[0]} />
+        <StaticStage step={activeRoutine.steps[0]} />
         {introPanel}
       </main>
     );
   } else if (displayPhase === "review") {
     content = (
       <main className="fallback-page page-frame" id="main-content">
-        <StaticStage step={naturalGlowRoutine.steps[naturalGlowRoutine.steps.length - 1]} />
+        <StaticStage step={activeRoutine.steps[activeRoutine.steps.length - 1]} />
         <ReviewPanel
-          routine={naturalGlowRoutine}
+          routine={activeRoutine}
           comfort={reviewComfort}
           ttsEnabled={state.ttsEnabled}
           localVoice={speechStatus.localChineseVoice}

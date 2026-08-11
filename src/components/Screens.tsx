@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   GuidanceProgress,
   RoutineSpec,
@@ -8,6 +8,213 @@ import type {
 import type { PreflightResult } from "../vision/preflight";
 import type { SpeechStatus } from "../services/speech";
 import type { CameraCapability } from "../services/camera";
+import {
+  capabilityLabels,
+  checkInspirationLink,
+  compileInspirationRoutine,
+  requestInspirationImport,
+  type InspirationAnalysis,
+  type InspirationScreenshot
+} from "../domain/inspiration";
+import { naturalGlowRoutine, validateRoutine } from "../domain/routine";
+
+async function fileToScreenshot(file: File): Promise<InspirationScreenshot> {
+  if (!(["image/png", "image/jpeg", "image/webp"] as string[]).includes(file.type)) {
+    throw new Error("截图只支持 PNG、JPEG 或 WebP。");
+  }
+  if (file.size > 6 * 1024 * 1024) throw new Error(`${file.name} 超过 6MB。`);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return { name: file.name, type: file.type as InspirationScreenshot["type"], dataBase64: btoa(binary) };
+}
+
+function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: RoutineSpec): void }) {
+  const [link, setLink] = useState("");
+  const [sourceCopy, setSourceCopy] = useState("");
+  const [screenshots, setScreenshots] = useState<File[]>([]);
+  const [useLlm, setUseLlm] = useState(false);
+  const [analysis, setAnalysis] = useState<InspirationAnalysis>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState(false);
+  const linkCheck = useMemo(() => checkInspirationLink(link), [link]);
+  const generatedRoutine = useMemo(
+    () => analysis ? compileInspirationRoutine(analysis, naturalGlowRoutine) : undefined,
+    [analysis]
+  );
+
+  const importContent = async () => {
+    setError("");
+    setAnalysis(undefined);
+    setSelected(false);
+    if (!linkCheck.valid || !linkCheck.normalizedUrl) {
+      setError(linkCheck.message);
+      return;
+    }
+    setLoading(true);
+    try {
+      const encoded = await Promise.all(screenshots.slice(0, 3).map(fileToScreenshot));
+      const result = await requestInspirationImport({
+        url: linkCheck.normalizedUrl,
+        userText: sourceCopy,
+        screenshots: encoded,
+        useLlm
+      });
+      setAnalysis(result);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "导入失败，请稍后重试。");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <section className="inspiration-card" aria-labelledby="inspiration-title">
+      <div className="inspiration-heading">
+        <div>
+          <p className="eyebrow">灵感导入 · 可运行 Demo</p>
+          <h2 id="inspiration-title">把喜欢的妆容，变成能跟着做的步骤</h2>
+        </div>
+        <span className="lab-chip">LAB</span>
+      </div>
+      <p>
+        粘贴小红书公开分享链接，系统会在本机团队服务器读取公开正文，并尝试对帖子图片或你主动选择的截图做 OCR。
+        <strong>默认只在当前无界妆伴服务器处理且不保存；只有主动勾选 MiniMax 测试时，才会发送受限素材。</strong>
+      </p>
+      <form
+        className="inspiration-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void importContent();
+        }}
+      >
+        <label htmlFor="inspiration-link">公开帖子链接</label>
+        <div className="inspiration-link-row">
+          <input
+            id="inspiration-link"
+            type="url"
+            inputMode="url"
+            autoComplete="off"
+            placeholder="https://xhslink.cn/o/..."
+            value={link}
+            onChange={(event) => {
+              setLink(event.target.value);
+              setAnalysis(undefined);
+              setSelected(false);
+            }}
+          />
+          <button className="button secondary" type="submit" disabled={loading || !linkCheck.valid}>
+            {loading ? "正在读取并识别…" : "读取并生成教程"}
+          </button>
+        </div>
+        <label htmlFor="inspiration-copy">帖子文字（可选）</label>
+        <textarea
+          id="inspiration-copy"
+          rows={3}
+          placeholder="例如：清透底妆、自然眉、膏状腮红……"
+          value={sourceCopy}
+          onChange={(event) => setSourceCopy(event.target.value)}
+        />
+        <label htmlFor="inspiration-screenshots">补充截图（可选，最多 3 张，每张不超过 6MB）</label>
+        <input
+          id="inspiration-screenshots"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          multiple
+          onChange={(event) => {
+            const files = Array.from(event.target.files ?? []);
+            if (files.length > 3) setError("最多选择 3 张截图；已保留前 3 张。");
+            setScreenshots(files.slice(0, 3));
+            setAnalysis(undefined);
+            setSelected(false);
+          }}
+        />
+        <label className="llm-consent-row">
+          <input
+            type="checkbox"
+            checked={useLlm}
+            onChange={(event) => {
+              setUseLlm(event.target.checked);
+              setAnalysis(undefined);
+              setSelected(false);
+            }}
+          />
+          <span>
+            使用 MiniMax 智能分析（测试）
+            <small>会把公开正文、OCR 摘录和最多一张低细节图片发送给 MiniMax；每次提交最多调用一次，未勾选时零调用。</small>
+          </span>
+        </label>
+      </form>
+      {error && <div className="import-result invalid" role="alert"><strong>导入未完成</strong><p>{error}</p></div>}
+      {analysis && generatedRoutine && (
+        <div className="import-result valid">
+          <strong role="status" aria-live="polite">已生成：{generatedRoutine.title}</strong>
+          <p>识别方式：{analysis.source.methods.map((method) => ({ public_text: "公开正文", user_text: "补充文字", ocr: "本地 OCR", llm: "MiniMax 结构化分析" })[method]).join(" + ")}</p>
+          {analysis.llm?.requested && (
+            <div className={`llm-result ${analysis.llm.used ? "used" : "fallback"}`}>
+              <strong>{analysis.llm.used ? "MiniMax 分析已使用" : "MiniMax 未使用，已安全降级"}</strong>
+              {analysis.llm.used ? (
+                <p>
+                  {analysis.llm.model} · 推理关闭 · {analysis.llm.imageIncluded ? "包含 1 张低细节图片" : "仅文本证据"}
+                  {analysis.llm.cacheHit ? " · 命中短时缓存，未产生新调用" : ""}
+                  {analysis.llm.usage ? ` · ${analysis.llm.usage.totalTokens} tokens` : ""}
+                </p>
+              ) : <p>{analysis.llm.fallbackReason}</p>}
+            </div>
+          )}
+          <div className="signal-list" aria-label="识别到的妆容模块">
+            {analysis.topics.map((topic) => <span key={topic.id}>{topic.label} · {Math.round(topic.confidence * 100)}%</span>)}
+          </div>
+          {analysis.ocr.length > 0 && (
+            <details>
+              <summary>OCR 结果（{analysis.ocr.length} 张）</summary>
+              <ul>{analysis.ocr.map((item) => <li key={`${item.origin}-${item.label}`}><strong>{item.label}：</strong>{item.excerpt || "未识别到清晰文字"}（置信度 {item.confidence}%）</li>)}</ul>
+            </details>
+          )}
+          <h3>统一步骤与现有能力</h3>
+          <ol className="generated-plan">
+            {generatedRoutine.steps.map((step) => (
+              <li key={step.id}>
+                <strong>{step.order}. {step.title}</strong>
+                <div className="capability-list">
+                  {step.capabilityIds.map((id) => <span key={id}>{capabilityLabels[id]}</span>)}
+                </div>
+              </li>
+            ))}
+          </ol>
+          <ul className="import-warnings">{analysis.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+          <button
+            className="button primary"
+            type="button"
+            onClick={() => {
+              const errors = validateRoutine(generatedRoutine);
+              if (errors.length) {
+                setError(`教程契约校验失败：${errors[0]}`);
+                return;
+              }
+              onUseRoutine(generatedRoutine);
+              setSelected(true);
+            }}
+          >
+            {selected ? "已选择这个教程" : "使用这个教程"}
+          </button>
+        </div>
+      )}
+      <details className="import-pipeline">
+        <summary>完整版本会怎样生成教程？</summary>
+        <ol>
+          <li>后台只读取白名单域名的公开页面，并限制跳转、响应大小和超时。</li>
+          <li>公开正文和本地 OCR 只负责识别妆容模块与证据，不直接成为操作指令。</li>
+          <li>编译器把证据映射到固定六步范式，并只声明当前客户端已经实现的能力。</li>
+          <li>教程始终是待审核草稿；用户确认后才能进入指导，正式内容仍需专家复核。</li>
+        </ol>
+      </details>
+    </section>
+  );
+}
 
 interface ConsentProps {
   notice?: string;
@@ -17,6 +224,7 @@ interface ConsentProps {
   onFontScale(scale: SessionState["fontScale"]): void;
   fontScale: SessionState["fontScale"];
   cameraCapability: CameraCapability;
+  onUseRoutine(routine: RoutineSpec): void;
 }
 
 export function ConsentScreen({
@@ -26,7 +234,8 @@ export function ConsentScreen({
   onFallback,
   onFontScale,
   fontScale,
-  cameraCapability
+  cameraCapability,
+  onUseRoutine
 }: ConsentProps) {
   return (
     <main className="landing page-frame" id="main-content">
@@ -36,6 +245,8 @@ export function ConsentScreen({
         <p className="hero-lead">现在做什么、做在哪里、下一步是什么——按自己的节奏完成一套自然气色妆。</p>
         <div className="prototype-banner" role="status">功能开发原型 · 教程内容待专业化妆师签字审核</div>
       </section>
+
+      <InspirationImportCard onUseRoutine={onUseRoutine} />
 
       {notice && <div className="notice-card" role="status">{notice}</div>}
       {error && <div className="error-card" role="alert">{error}</div>}
@@ -174,6 +385,7 @@ interface IntroProps {
   onExit(): void;
   onTts(enabled: boolean): void;
   onRate(rate: 0.75 | 1 | 1.25): void;
+  onVoice(voiceURI: string): void;
   onGesture(enabled: boolean): void;
   onFontScale(scale: SessionState["fontScale"]): void;
 }
@@ -188,6 +400,7 @@ export function RoutineIntroPanel({
   onExit,
   onTts,
   onRate,
+  onVoice,
   onGesture,
   onFontScale
 }: IntroProps) {
@@ -229,6 +442,25 @@ export function RoutineIntroPanel({
         </label>
         {state.ttsEnabled && !speechStatus.localChineseVoice && (
           <p className="inline-warning" role="status">当前没有可确认的本地中文语音，将只显示字幕。</p>
+        )}
+        {state.ttsEnabled && speechStatus.localChineseVoice && (
+          <label className="control-row">
+            <span>本地音色</span>
+            <select
+              value={speechStatus.selectedVoiceURI ?? ""}
+              onChange={(event) => onVoice(event.target.value)}
+              aria-describedby="voice-boundary"
+            >
+              {speechStatus.voiceOptions.map((voice) => (
+                <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {state.ttsEnabled && speechStatus.localChineseVoice && (
+          <p id="voice-boundary" className="voice-boundary">
+            当前使用设备系统音色“{speechStatus.selectedVoiceName}”。可选项取决于本机；网页能调整音色和语速，但不能保证神经语音级情绪。
+          </p>
         )}
         <label className="control-row">
           <span>语速</span>
@@ -329,6 +561,7 @@ export function GuidePanel({
       </div>
       <h1 id="step-title" ref={headingRef} tabIndex={-1}>{step.title}</h1>
       <p className="main-instruction">{step.instruction}</p>
+      <div className="coach-note"><span aria-hidden="true">✦</span><p>{step.coachMessage}</p></div>
       <div className="caption-card" aria-label="持续字幕">{step.caption}</div>
 
       {notice && <div className="notice-card small">{notice}</div>}
@@ -416,7 +649,7 @@ export function ReviewPanel({
 }: ReviewProps) {
   return (
     <section className="side-panel review-panel" aria-labelledby="review-title">
-      <p className="step-kicker">第 6/{routine.steps.length} 步</p>
+      <p className="step-kicker">第 {routine.steps.length}/{routine.steps.length} 步</p>
       <h1 id="review-title" tabIndex={-1}>最终复盘</h1>
       <p className="main-instruction">请看看整体是否自然、舒适。这里没有分数，也不会判断好坏。</p>
       <fieldset className="review-options">
@@ -427,7 +660,7 @@ export function ReviewPanel({
       </fieldset>
       <div className="review-summary">
         <h2>已走过的步骤</h2>
-        <ol>{routine.steps.slice(0, 5).map((step) => <li key={step.id}>{step.title}</li>)}</ol>
+        <ol>{routine.steps.slice(0, -1).map((step) => <li key={step.id}>{step.title}</li>)}</ol>
       </div>
       <div className="action-row" aria-label="语音控制">
         <button className="button secondary" type="button" onClick={onReplay} disabled={!ttsEnabled || !localVoice}>重播本步</button>

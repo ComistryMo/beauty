@@ -62,6 +62,18 @@ SOFTWARE.
 
 文件摘要只能证明当前副本与记录字节一致，不能替代许可证审查。升级 npm 包、模型版本或下载来源时，必须重新核对条款、更新本文件和资源清单。MediaPipe、Google 及相关标识属于其各自权利人；本项目与 Google 无隶属或背书关系。
 
+## Tesseract.js 与简体中文 OCR 数据
+
+- 组件：`tesseract.js@7.0.0`
+- 来源：[Tesseract.js 官方仓库](https://github.com/naptha/tesseract.js)
+- 许可证：Apache License 2.0
+- 用途：在无界妆伴本机 Node.js Demo 服务中执行 OCR；用户截图不会被转发给第三方 OCR 服务。
+- 语言数据：`@tesseract.js-data/chi_sim@1.0.0`
+- 语言数据来源：[naptha/tessdata](https://github.com/naptha/tessdata)
+- 语言数据许可证：MIT License（以包内声明和上游仓库为准）
+
+语言数据安装在 `node_modules`，不打包进浏览器 `dist`；团队服务首次 OCR 会在本机初始化对应 Worker 和 WASM。升级 OCR 引擎或语言数据时应重新核对许可证与识别质量。
+
 ## Apache License 2.0
 
 ```text

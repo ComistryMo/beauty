@@ -1,6 +1,87 @@
 import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 
+test("小红书导入经同源 API 编译为现有六步指导能力", async ({ page }) => {
+  const offOriginRequests: string[] = [];
+  let importRequestBody: unknown;
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
+  });
+  await page.route("**/api/inspiration/import", async (route) => {
+    importRequestBody = route.request().postDataJSON();
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        analysis: {
+          schemaVersion: "1.0",
+          source: {
+            platform: "xiaohongshu",
+            title: "懒人10分出门通勤妆",
+            canonicalUrl: "https://www.xiaohongshu.com/explore/demo",
+            extractedAt: "2026-08-11T00:00:00.000Z",
+            methods: ["public_text", "ocr", "llm"]
+          },
+          topics: [
+            { id: "base", label: "底妆与定妆", evidence: "轻薄底妆", confidence: 0.9 },
+            { id: "brow", label: "眉妆", evidence: "沿眉形填补", confidence: 0.88 },
+            { id: "blush", label: "腮红", evidence: "轻拍腮红", confidence: 0.86 },
+            { id: "lip", label: "唇妆", evidence: "薄涂口红", confidence: 0.84 }
+          ],
+          ocr: [{ label: "帖子图片 1", origin: "linked_image", confidence: 81, excerpt: "七步极速化妆顺序" }],
+          llm: {
+            requested: true,
+            used: true,
+            cacheHit: false,
+            provider: "MiniMax",
+            model: "MiniMax-M3",
+            reasoning: "none",
+            imageIncluded: true,
+            usage: { inputTokens: 200, outputTokens: 300, totalTokens: 500 }
+          },
+          llmPlan: {
+            title: "清透通勤妆",
+            summary: "根据公开证据编译的低负担通勤妆教程草稿。",
+            modules: ["prep", "base", "brow", "blush", "lip"].map((slot, index) => ({
+              slot,
+              include: true,
+              title: ["妆前准备", "轻薄底妆", "自然眉", "少量腮红", "薄涂唇妆"][index],
+              instruction: "少量多次，按自己的节奏完成；如有不适立即停止。",
+              caption: "少量多次，保持舒适。",
+              ttsText: "我们慢慢完成这一步，觉得舒服就可以继续。",
+              coachMessage: "不用着急，你可以随时暂停。",
+              evidenceIds: ["base"],
+              capabilityIds: ["caption.show", "tts.speak", "session.userConfirm"]
+            })),
+            safetyNotes: ["不适时立即停止。"],
+            uncertaintyNotes: []
+          },
+          warnings: ["机器生成草稿，待用户确认。"]
+        }
+      })
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "标准", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByLabel("公开帖子链接").fill("http://xhslink.cn/o/5H6u35zshGm");
+  await page.getByLabel("帖子文字（可选）").fill("清透底妆，少量腮红，再加唇釉");
+  await page.getByLabel(/使用 MiniMax 智能分析/).check();
+  await page.getByRole("button", { name: "读取并生成教程" }).click();
+
+  await expect(page.getByText(/已生成：清透通勤妆/)).toBeVisible();
+  await expect(page.getByText("MiniMax 分析已使用")).toBeVisible();
+  await expect(page.getByText("Face Landmarker 目标区").first()).toBeVisible();
+  await page.getByText("OCR 结果（1 张）").click();
+  await expect(page.getByText("七步极速化妆顺序")).toBeVisible();
+  await page.getByRole("button", { name: "使用这个教程" }).click();
+  await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "清透通勤妆 · 跟画版" })).toBeVisible();
+  expect(importRequestBody).toMatchObject({ url: "http://xhslink.cn/o/5H6u35zshGm", userText: "清透底妆，少量腮红，再加唇釉", useLlm: true });
+  expect(offOriginRequests).toEqual([]);
+});
+
 const completionButtons = [
   "准备好了",
   "底妆完成",

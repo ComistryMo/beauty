@@ -50,7 +50,7 @@ export function createInitialSession(notice?: string): SessionState {
     gestureEnabled: true,
     ttsEnabled: false,
     speechRate: 0.75,
-    fontScale: "large",
+    fontScale: "standard",
     qualityLevel: "preferred",
     notice
   };

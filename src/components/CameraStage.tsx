@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useRef } from "react";
+import { forwardRef, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import type {
   GestureState,
   GuidanceProgress,
@@ -35,6 +35,10 @@ const CameraStage = forwardRef<HTMLVideoElement, CameraStageProps>(function Came
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawRef = useRef<() => void>(() => undefined);
+  const [cameraHeight, setCameraHeight] = useState(58);
+  const stageStyle = {
+    "--camera-user-height": `${cameraHeight}dvh`
+  } as CSSProperties;
 
   const draw = useCallback(() => {
     const stage = stageRef.current;
@@ -186,6 +190,7 @@ const CameraStage = forwardRef<HTMLVideoElement, CameraStageProps>(function Came
       <div
         className="camera-stage"
         ref={stageRef}
+        style={stageStyle}
         data-source-orientation={snapshot.sourceHeight > snapshot.sourceWidth ? "portrait" : "landscape"}
       >
         <video ref={videoRef} className="camera-video" playsInline muted aria-label={cameraLabel} />
@@ -199,6 +204,21 @@ const CameraStage = forwardRef<HTMLVideoElement, CameraStageProps>(function Came
           <span className="camera-status-detail" aria-hidden="true"> · 画面仅在本机内存处理</span>
         </div>
         {paused && <div className="camera-paused">分析已暂停</div>}
+      </div>
+      <div className="camera-size-controls">
+        <label htmlFor="camera-height">镜面大小</label>
+        <input
+          id="camera-height"
+          type="range"
+          min="38"
+          max="68"
+          step="2"
+          value={cameraHeight}
+          onChange={(event) => setCameraHeight(Number(event.target.value))}
+          aria-valuetext={`${cameraHeight}% 屏幕高度`}
+        />
+        <output htmlFor="camera-height">{cameraHeight}%</output>
+        <button className="camera-size-reset" type="button" onClick={() => setCameraHeight(58)}>恢复</button>
       </div>
       <p className="camera-equivalent">
         {zones.length ? `当前显示 ${zones.map((zone) => zone.label).join("、")}。` : "当前没有需要追踪的化妆区域。"}

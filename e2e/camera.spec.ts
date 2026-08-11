@@ -80,6 +80,13 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
     )
     .toEqual({ width: 640, height: 480 });
 
+  const cameraStage = page.locator(".camera-stage");
+  const defaultStageHeight = (await cameraStage.boundingBox())!.height;
+  await page.getByLabel("镜面大小").fill("38");
+  await expect.poll(async () => (await cameraStage.boundingBox())!.height).toBeLessThan(defaultStageHeight);
+  await page.getByRole("button", { name: "恢复" }).click();
+  await expect.poll(async () => (await cameraStage.boundingBox())!.height).toBeGreaterThan(defaultStageHeight - 2);
+
   await page.getByRole("button", { name: /继续$/ }).click();
   const routineHeading = page.getByRole("heading", { level: 1, name: "银龄自然气色妆" });
   await expect(routineHeading).toBeVisible();

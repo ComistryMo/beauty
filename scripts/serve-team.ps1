@@ -32,14 +32,14 @@ if (-not (Test-Path -LiteralPath $indexPath -PathType Leaf)) {
 
 $resolvedDist = (Resolve-Path -LiteralPath $distPath).Path
 $nodeCommand = Get-Command "node" -ErrorAction SilentlyContinue
-$viteScript = Join-Path $projectRoot "node_modules\vite\bin\vite.js"
+$appServerScript = Join-Path $projectRoot "server\app-server.mjs"
 
 if (-not $nodeCommand) {
     Write-Error "The node command was not found. Reopen PowerShell after installing Node.js."
 }
 
-if (-not (Test-Path -LiteralPath $viteScript -PathType Leaf)) {
-    Write-Error "Missing $viteScript. Run npm ci first."
+if (-not (Test-Path -LiteralPath $appServerScript -PathType Leaf)) {
+    Write-Error "Missing $appServerScript. Restore the server folder and retry."
 }
 
 if (Get-NetTCPConnection -LocalPort $previewPort -State Listen -ErrorAction SilentlyContinue) {
@@ -62,7 +62,7 @@ $serveExitCode = 0
 try {
     $previewProcess = Start-Process `
         -FilePath $nodeCommand.Source `
-        -ArgumentList @($viteScript, "preview", "--host", "127.0.0.1", "--port", "$previewPort", "--strictPort") `
+        -ArgumentList @($appServerScript, "--host", "127.0.0.1", "--port", "$previewPort") `
         -WorkingDirectory $projectRoot `
         -WindowStyle Hidden `
         -PassThru
@@ -71,7 +71,7 @@ try {
     for ($attempt = 0; $attempt -lt 40; $attempt += 1) {
         $previewProcess.Refresh()
         if ($previewProcess.HasExited) {
-            Write-Error "The local Vite preview exited before it became ready."
+            Write-Error "The local demo server exited before it became ready."
         }
         try {
             $response = Invoke-WebRequest -UseBasicParsing -Uri $previewUrl -TimeoutSec 1
@@ -86,7 +86,7 @@ try {
     }
 
     if (-not $previewReady) {
-        Write-Error "The local Vite preview did not become ready at $previewUrl."
+        Write-Error "The local demo server did not become ready at $previewUrl."
     }
 
     & $tailscaleExecutable serve $previewUrl

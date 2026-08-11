@@ -38,13 +38,13 @@ class FakeSpeechSynthesis extends EventTarget {
   });
 }
 
-function voice(lang: string, localService: boolean): SpeechSynthesisVoice {
+function voice(lang: string, localService: boolean, name = `${lang}-${localService ? "local" : "remote"}`): SpeechSynthesisVoice {
   return {
     default: false,
     lang,
     localService,
-    name: `${lang}-${localService ? "local" : "remote"}`,
-    voiceURI: `${lang}-${localService ? "local" : "remote"}`
+    name,
+    voiceURI: name
   };
 }
 
@@ -114,6 +114,23 @@ describe("SpeechService", () => {
     synthesis.voices = [];
     synthesis.dispatchEvent(new Event("voiceschanged"));
     expect(synthesis.getVoices).toHaveBeenCalledTimes(readsBeforeDispose);
+  });
+
+  it("lists and switches only between local Simplified Chinese voices", () => {
+    const first = voice("zh-CN", true, "本地女声一");
+    const second = voice("zh-Hans", true, "本地女声二");
+    installSpeech([first, voice("zh-CN", false, "联网音色"), second, voice("en-US", true, "English")]);
+    const statuses: SpeechStatus[] = [];
+    const service = new SpeechService((status) => statuses.push(status));
+
+    expect(service.voiceOptions.map((item) => item.name)).toEqual(["本地女声一", "本地女声二"]);
+    expect(service.selectedVoiceURI).toBe("本地女声一");
+    expect(service.selectVoice("本地女声二")).toBe(true);
+    expect(statuses.at(-1)).toMatchObject({
+      selectedVoiceURI: "本地女声二",
+      selectedVoiceName: "本地女声二"
+    });
+    expect(service.selectVoice("联网音色")).toBe(false);
   });
 
   it("replays the last instruction at its chosen rate", () => {

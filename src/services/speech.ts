@@ -1,8 +1,17 @@
 export type SpeechRate = 0.75 | 1 | 1.25;
 
+export interface SpeechVoiceOption {
+  voiceURI: string;
+  name: string;
+  lang: string;
+}
+
 export interface SpeechStatus {
   supported: boolean;
   localChineseVoice: boolean;
+  voiceOptions: SpeechVoiceOption[];
+  selectedVoiceURI?: string;
+  selectedVoiceName?: string;
   speaking: boolean;
   paused: boolean;
 }
@@ -27,6 +36,23 @@ export class SpeechService {
 
   get hasLocalChineseVoice(): boolean {
     return Boolean(this.voice);
+  }
+
+  get voiceOptions(): SpeechVoiceOption[] {
+    if (!this.supported) return [];
+    return this.localChineseVoices().map(({ voiceURI, name, lang }) => ({ voiceURI, name, lang }));
+  }
+
+  get selectedVoiceURI(): string | undefined {
+    return this.voice?.voiceURI;
+  }
+
+  selectVoice(voiceURI: string): boolean {
+    const selected = this.localChineseVoices().find((candidate) => candidate.voiceURI === voiceURI);
+    if (!selected) return false;
+    this.voice = selected;
+    this.emitStatus();
+    return true;
   }
 
   speak(text: string, rate: SpeechRate): boolean {
@@ -77,16 +103,24 @@ export class SpeechService {
 
   private refreshVoices = (): void => {
     if (!this.supported) return;
-    this.voice = window.speechSynthesis
-      .getVoices()
-      .find((candidate) => /^zh(?:-CN|-Hans)/i.test(candidate.lang) && candidate.localService === true);
+    const voices = this.localChineseVoices();
+    this.voice = voices.find((candidate) => candidate.voiceURI === this.voice?.voiceURI) ?? voices[0];
     this.emitStatus();
   };
+
+  private localChineseVoices(): SpeechSynthesisVoice[] {
+    return window.speechSynthesis
+      .getVoices()
+      .filter((candidate) => /^zh(?:-CN|-Hans)/i.test(candidate.lang) && candidate.localService === true);
+  }
 
   private emitStatus(): void {
     this.statusCallback?.({
       supported: this.supported,
       localChineseVoice: Boolean(this.voice),
+      voiceOptions: this.voiceOptions,
+      selectedVoiceURI: this.voice?.voiceURI,
+      selectedVoiceName: this.voice?.name,
       speaking: this.supported ? window.speechSynthesis.speaking : false,
       paused: this.supported ? window.speechSynthesis.paused : false
     });

@@ -4,11 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 4173 --strictPort",
+    "dev": "node server/app-server.mjs --dev --host 0.0.0.0 --port 4173",
+    "dev:minimax": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\run-minimax-demo.ps1",
     "build": "tsc -b && vite build",
     "build:share": "tsc -b && vite build --mode share",
     "share:team": "npm run build:share && powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\serve-team.ps1",
-    "preview": "vite preview --host 0.0.0.0",
+    "share:team:minimax": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\run-minimax-demo.ps1 -Share",
+    "preview": "node server/app-server.mjs --host 0.0.0.0 --port 4173",
+    "demo": "npm run build:share && node server/app-server.mjs --host 127.0.0.1 --port 4173",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
@@ -17,8 +20,10 @@
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "1.0.1",
+    "@tesseract.js-data/chi_sim": "1.0.0",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "tesseract.js": "7.0.0"
   },
   "devDependencies": {
     "@playwright/test": "1.62.1",

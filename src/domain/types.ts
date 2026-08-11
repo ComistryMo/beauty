@@ -20,6 +20,19 @@ export type RoutinePhase =
 export type SemanticSide = "user_left" | "user_right" | "bilateral" | "center" | "none";
 export type InteractionPoint = "nearest_fingertip" | "thumb_index_midpoint" | "index_fingertip" | "user_confirmation_only";
 
+/**
+ * Closed capability vocabulary for every tutorial, including imported drafts.
+ * Importers may compose these existing app abilities, but cannot invent a
+ * detector or claim a capability that is not implemented by this client.
+ */
+export type TutorialCapabilityId =
+  | "caption.show"
+  | "tts.speak"
+  | "face.targetZones"
+  | "hand.zoneObservation"
+  | "gesture.next"
+  | "session.userConfirm";
+
 export interface TargetZone {
   id: string;
   label: string;
@@ -45,7 +58,9 @@ export interface StepSpec {
   title: string;
   instruction: string;
   caption: string;
+  coachMessage: string;
   ttsText: string;
+  capabilityIds: TutorialCapabilityId[];
   completionText: string;
   safetyNotes: string[];
   estimatedSeconds: number;
@@ -72,6 +87,15 @@ export interface RoutineSpec {
   estimatedMinutes: [number, number];
   requiredItems: string[];
   globalSafetyNotes: string[];
+  source?: {
+    kind: "inspiration_import";
+    platform: "xiaohongshu" | "rednote";
+    title: string;
+    url: string;
+    extractedAt: string;
+    methods: Array<"public_text" | "ocr" | "user_text" | "llm">;
+    notice: string;
+  };
   expertReview: ExpertReview;
   steps: StepSpec[];
 }
