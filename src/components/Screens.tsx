@@ -7,29 +7,17 @@ import type {
 } from "../domain/types";
 import type { PreflightResult } from "../vision/preflight";
 import type { SpeechStatus } from "../services/speech";
+import type { CloudSpeechStatus } from "../services/cloudSpeech";
 import type { CameraCapability } from "../services/camera";
 import {
   capabilityLabels,
   checkInspirationLink,
   compileInspirationRoutine,
+  prepareInspirationScreenshot,
   requestInspirationImport,
-  type InspirationAnalysis,
-  type InspirationScreenshot
+  type InspirationAnalysis
 } from "../domain/inspiration";
 import { naturalGlowRoutine, validateRoutine } from "../domain/routine";
-
-async function fileToScreenshot(file: File): Promise<InspirationScreenshot> {
-  if (!(["image/png", "image/jpeg", "image/webp"] as string[]).includes(file.type)) {
-    throw new Error("截图只支持 PNG、JPEG 或 WebP。");
-  }
-  if (file.size > 6 * 1024 * 1024) throw new Error(`${file.name} 超过 6MB。`);
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  }
-  return { name: file.name, type: file.type as InspirationScreenshot["type"], dataBase64: btoa(binary) };
-}
 
 function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: RoutineSpec): void }) {
   const [link, setLink] = useState("");
@@ -56,7 +44,7 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
     }
     setLoading(true);
     try {
-      const encoded = await Promise.all(screenshots.slice(0, 3).map(fileToScreenshot));
+      const encoded = await Promise.all(screenshots.slice(0, 3).map(prepareInspirationScreenshot));
       const result = await requestInspirationImport({
         url: linkCheck.normalizedUrl,
         userText: sourceCopy,
@@ -144,7 +132,7 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
           />
           <span>
             使用 MiniMax 智能分析（测试）
-            <small>会把公开正文、OCR 摘录和最多一张低细节图片发送给 MiniMax；每次提交最多调用一次，未勾选时零调用。</small>
+            <small>会把公开正文、OCR 摘录和最多一张低细节图片发送给 MiniMax；相同请求会合并，服务端默认每小时最多 6 次真实调用，未勾选时零调用。</small>
           </span>
         </label>
       </form>
@@ -160,6 +148,7 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
                 <p>
                   {analysis.llm.model} · 推理关闭 · {analysis.llm.imageIncluded ? "包含 1 张低细节图片" : "仅文本证据"}
                   {analysis.llm.cacheHit ? " · 命中短时缓存，未产生新调用" : ""}
+                  {analysis.llm.sharedRequest ? " · 合并了相同的并发请求，未重复计费" : ""}
                   {analysis.llm.usage ? ` · ${analysis.llm.usage.totalTokens} tokens` : ""}
                 </p>
               ) : <p>{analysis.llm.fallbackReason}</p>}
@@ -328,6 +317,20 @@ export function CameraStartingScreen({ onCancel, onFallback }: StartingProps) {
   );
 }
 
+export function CameraStartingPanel({ onCancel, onFallback }: StartingProps) {
+  return (
+    <section className="side-panel preflight-panel" aria-labelledby="camera-starting-panel-title">
+      <p className="step-kicker">摄像头已连接</p>
+      <h1 id="camera-starting-panel-title" tabIndex={-1}>正在加载本地分析</h1>
+      <p className="lead-in">镜面会先显示，面部模型在后台加载。若模型不可用，仍可保留镜面并使用按钮完成教程。</p>
+      <div className="action-row">
+        <button className="button secondary" type="button" onClick={onCancel}>取消</button>
+        <button className="button ghost" type="button" onClick={onFallback}>改用无相机教程</button>
+      </div>
+    </section>
+  );
+}
+
 interface PreflightProps {
   result: PreflightResult;
   announcement: string;
@@ -381,10 +384,15 @@ interface IntroProps {
   state: SessionState;
   notice?: string;
   speechStatus: SpeechStatus;
+  cloudSpeechStatus: CloudSpeechStatus;
+  aiProviderAvailable: boolean;
+  availableAiPersonas: SessionState["speechPersona"][];
   onStart(): void;
   onExit(): void;
   onTts(enabled: boolean): void;
   onRate(rate: 0.75 | 1 | 1.25): void;
+  onSpeechProvider(provider: SessionState["speechProvider"]): void;
+  onSpeechPersona(persona: SessionState["speechPersona"]): void;
   onVoice(voiceURI: string): void;
   onGesture(enabled: boolean): void;
   onFontScale(scale: SessionState["fontScale"]): void;
@@ -396,10 +404,15 @@ export function RoutineIntroPanel({
   state,
   notice,
   speechStatus,
+  cloudSpeechStatus,
+  aiProviderAvailable,
+  availableAiPersonas,
   onStart,
   onExit,
   onTts,
   onRate,
+  onSpeechProvider,
+  onSpeechPersona,
   onVoice,
   onGesture,
   onFontScale
@@ -438,12 +451,26 @@ export function RoutineIntroPanel({
         <legend>辅助设置</legend>
         <label className="switch-row">
           <input type="checkbox" checked={state.ttsEnabled} onChange={(event) => onTts(event.target.checked)} />
-          <span><strong>语音朗读</strong><small>只使用设备上的本地中文语音；字幕始终显示。</small></span>
+          <span><strong>语音朗读</strong><small>可选择设备语音或已配置的 MiniMax 自然语音；字幕始终显示。</small></span>
         </label>
-        {state.ttsEnabled && !speechStatus.localChineseVoice && (
+        {state.ttsEnabled && (
+          <label className="control-row">
+            <span>朗读方式</span>
+            <select
+              value={state.speechProvider}
+              onChange={(event) => onSpeechProvider(event.target.value as SessionState["speechProvider"])}
+            >
+              <option value="local">设备语音 · 隐私优先</option>
+              <option value="minimax" disabled={!aiProviderAvailable}>
+                {cloudSpeechStatus.configLoaded ? "MiniMax AI 自然语音" : "正在检查 AI 语音…"}
+              </option>
+            </select>
+          </label>
+        )}
+        {state.ttsEnabled && state.speechProvider === "local" && !speechStatus.localChineseVoice && (
           <p className="inline-warning" role="status">当前没有可确认的本地中文语音，将只显示字幕。</p>
         )}
-        {state.ttsEnabled && speechStatus.localChineseVoice && (
+        {state.ttsEnabled && state.speechProvider === "local" && speechStatus.localChineseVoice && (
           <label className="control-row">
             <span>本地音色</span>
             <select
@@ -457,9 +484,36 @@ export function RoutineIntroPanel({
             </select>
           </label>
         )}
-        {state.ttsEnabled && speechStatus.localChineseVoice && (
+        {state.ttsEnabled && state.speechProvider === "local" && speechStatus.localChineseVoice && (
           <p id="voice-boundary" className="voice-boundary">
             当前使用设备系统音色“{speechStatus.selectedVoiceName}”。可选项取决于本机；网页能调整音色和语速，但不能保证神经语音级情绪。
+          </p>
+        )}
+        {state.ttsEnabled && state.speechProvider === "minimax" && (
+          <>
+            <label className="control-row">
+              <span>陪伴风格</span>
+              <select
+                value={state.speechPersona}
+                onChange={(event) => onSpeechPersona(event.target.value as SessionState["speechPersona"])}
+              >
+                <option value="gentle" disabled={!availableAiPersonas.includes("gentle")}>温柔陪伴</option>
+                <option value="cheerful" disabled={!availableAiPersonas.includes("cheerful")}>元气朋友</option>
+                <option value="concise" disabled={!availableAiPersonas.includes("concise")}>简洁教练</option>
+              </select>
+            </label>
+            <p className="voice-boundary" role={cloudSpeechStatus.error ? "status" : undefined}>
+              {routine.id === "silver-natural-glow"
+                ? "内置教程只播放预生成 MP3；运行时不会为固定文字调用 MiniMax。"
+                : "动态教程只会把当前步骤的朗读文字和所选风格发送给 MiniMax；不会发送图片、链接或人脸数据。"}
+              {cloudSpeechStatus.model ? ` 当前模型：${cloudSpeechStatus.model}。` : ""}
+              {cloudSpeechStatus.error ? ` ${cloudSpeechStatus.error}` : ""}
+            </p>
+          </>
+        )}
+        {state.ttsEnabled && !aiProviderAvailable && cloudSpeechStatus.configLoaded && (
+          <p className="inline-warning" role="status">
+            当前教程没有完整的 AI 音频或服务端未配置密钥，因此 AI 语音不可选；设备语音和字幕仍可使用。
           </p>
         )}
         <label className="control-row">
@@ -507,7 +561,7 @@ interface GuideProps {
   mode: SessionState["mode"];
   notice?: string;
   ttsEnabled: boolean;
-  localVoice: boolean;
+  speechAvailable: boolean;
   gestureEnabled: boolean;
   gestureAvailable: boolean;
   onPrevious(): void;
@@ -529,7 +583,7 @@ export function GuidePanel({
   mode,
   notice,
   ttsEnabled,
-  localVoice,
+  speechAvailable,
   gestureEnabled,
   gestureAvailable,
   onPrevious,
@@ -609,8 +663,8 @@ export function GuidePanel({
 
       <div className="guide-controls" aria-label="教程控制">
         <button className="button secondary" type="button" onClick={onPrevious} disabled={currentStepIndex === 0}>上一步</button>
-        <button className="button secondary" type="button" onClick={onReplay} disabled={!ttsEnabled || !localVoice}>重播</button>
-        <button className="button secondary" type="button" onClick={onStopSpeech} disabled={!ttsEnabled || !localVoice}>停止朗读</button>
+        <button className="button secondary" type="button" onClick={onReplay} disabled={!ttsEnabled || !speechAvailable}>重播</button>
+        <button className="button secondary" type="button" onClick={onStopSpeech} disabled={!ttsEnabled || !speechAvailable}>停止朗读</button>
         <button className="button secondary" type="button" onClick={onPause}>{paused ? "继续" : "暂停"}</button>
         <button className="button primary" type="button" onClick={onNext}>{step.completionText || "下一步"}</button>
       </div>
@@ -624,7 +678,7 @@ interface ReviewProps {
   routine: RoutineSpec;
   comfort: ReviewChoice;
   ttsEnabled: boolean;
-  localVoice: boolean;
+  speechAvailable: boolean;
   onComfortChange(comfort: ReviewChoice): void;
   onReplay(): void;
   onStopSpeech(): void;
@@ -639,7 +693,7 @@ export function ReviewPanel({
   routine,
   comfort,
   ttsEnabled,
-  localVoice,
+  speechAvailable,
   onComfortChange,
   onReplay,
   onStopSpeech,
@@ -663,8 +717,8 @@ export function ReviewPanel({
         <ol>{routine.steps.slice(0, -1).map((step) => <li key={step.id}>{step.title}</li>)}</ol>
       </div>
       <div className="action-row" aria-label="语音控制">
-        <button className="button secondary" type="button" onClick={onReplay} disabled={!ttsEnabled || !localVoice}>重播本步</button>
-        <button className="button secondary" type="button" onClick={onStopSpeech} disabled={!ttsEnabled || !localVoice}>停止朗读</button>
+        <button className="button secondary" type="button" onClick={onReplay} disabled={!ttsEnabled || !speechAvailable}>重播本步</button>
+        <button className="button secondary" type="button" onClick={onStopSpeech} disabled={!ttsEnabled || !speechAvailable}>停止朗读</button>
       </div>
       <div className="action-stack compact">
         <button

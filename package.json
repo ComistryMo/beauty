@@ -10,13 +10,15 @@
     "build:share": "tsc -b && vite build --mode share",
     "share:team": "npm run build:share && powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\serve-team.ps1",
     "share:team:minimax": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\run-minimax-demo.ps1 -Share",
+    "speech:generate": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\generate-fixed-tts.ps1",
     "preview": "node server/app-server.mjs --host 0.0.0.0 --port 4173",
     "demo": "npm run build:share && node server/app-server.mjs --host 127.0.0.1 --port 4173",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "typecheck": "tsc -b --pretty false",
-    "verify:assets": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\verify-assets.ps1"
+    "verify:assets": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\verify-assets.ps1",
+    "verify:speech": "node .\\scripts\\verify-fixed-tts.mjs"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "1.0.1",

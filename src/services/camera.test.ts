@@ -35,7 +35,8 @@ describe("camera error mapping", () => {
     ["NotFoundError", "CAMERA_NOT_FOUND"],
     ["NotReadableError", "CAMERA_BUSY"],
     ["AbortError", "CAMERA_BUSY"],
-    ["OverconstrainedError", "CAMERA_CONSTRAINT_FAILED"]
+    ["OverconstrainedError", "CAMERA_CONSTRAINT_FAILED"],
+    ["TimeoutError", "CAMERA_UNKNOWN"]
   ])("maps %s to %s", (name, code) => {
     expect(mapCameraError(new DOMException("failure", name)).code).toBe(code);
   });
@@ -73,12 +74,14 @@ describe("camera capability", () => {
     });
   });
 
-  it("rejects camera consent when a required local-vision API is missing", () => {
+  it("keeps the camera available in mirror-only mode when a local-vision API is missing", () => {
     installMediaDevices(vi.fn(), true);
     vi.stubGlobal("OffscreenCanvas", undefined);
     expect(detectCameraCapability()).toMatchObject({
-      available: false,
-      code: "CAMERA_UNSUPPORTED"
+      available: true,
+      code: "AVAILABLE",
+      visionAvailable: false,
+      missingVisionFeatures: ["OffscreenCanvas"]
     });
   });
 });
@@ -194,5 +197,25 @@ describe("CameraService", () => {
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(tracks[0].stop).toHaveBeenCalledTimes(1);
     expect(service.activeStream).toBeUndefined();
+  });
+
+  it("times out a stalled Safari permission request and stops a late stream", async () => {
+    vi.useFakeTimers();
+    const { stream, tracks } = fakeStream();
+    let resolveRequest!: (stream: MediaStream) => void;
+    installMediaDevices(vi.fn(() => new Promise<MediaStream>((resolve) => {
+      resolveRequest = resolve;
+    })));
+    const service = new CameraService();
+
+    const pending = service.request(vi.fn());
+    const rejection = expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejection;
+
+    resolveRequest(stream);
+    await Promise.resolve();
+    expect(tracks[0].stop).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 });

@@ -59,8 +59,53 @@ describe("MiniMax constrained tutorial planner", () => {
       status: "completed",
       output: [{ type: "function_call", name: "compile_makeup_tutorial", arguments: JSON.stringify(raw) }]
     }), { status: 200, headers: { "content-type": "application/json" } }));
-    await expect(createMinimaxTutorialPlan(fixture("invalid-capability"), { apiKey: "test-key", fetchImpl: fetchMock }))
+    await expect(createMinimaxTutorialPlan(fixture("invalid-capability"), { apiKey: "invalid-capability-key", fetchImpl: fetchMock }))
       .rejects.toThrow("unsupported capability");
+  });
+
+  it("deduplicates identical requests that arrive before the first response finishes", async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async () => {
+      await gate;
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "function_call", name: "compile_makeup_tutorial", arguments: JSON.stringify(validArguments()) }]
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const input = fixture("concurrent-deduplication");
+    const first = createMinimaxTutorialPlan(input, { apiKey: "concurrent-key", fetchImpl: fetchMock });
+    const second = createMinimaxTutorialPlan(input, { apiKey: "concurrent-key", fetchImpl: fetchMock });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    release();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.used).toBe(true);
+    expect(firstResult.sharedRequest).toBeUndefined();
+    expect(secondResult).toMatchObject({ used: true, sharedRequest: true });
+  });
+
+  it("falls back without a provider request after the per-key hourly test budget is exhausted", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      status: "completed",
+      output: [{ type: "function_call", name: "compile_makeup_tutorial", arguments: JSON.stringify(validArguments()) }]
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+    const options = { apiKey: "budget-key", fetchImpl: fetchMock, maxCallsPerHour: 1 };
+    const first = await createMinimaxTutorialPlan(fixture("budget-first"), options);
+    const second = await createMinimaxTutorialPlan(fixture("budget-second"), options);
+    expect(first.used).toBe(true);
+    expect(second).toEqual({ used: false, reason: "MiniMax 测试额度已达到每小时 1 次上限。" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects prohibited claims hidden in safety and uncertainty notes", async () => {
+    const raw = validArguments();
+    raw.uncertainty_notes = ["可以百分百完美复刻原妆容。"];
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      status: "completed",
+      output: [{ type: "function_call", name: "compile_makeup_tutorial", arguments: JSON.stringify(raw) }]
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+    await expect(createMinimaxTutorialPlan(fixture("unsafe-notes"), { apiKey: "unsafe-notes-key", fetchImpl: fetchMock }))
+      .rejects.toThrow("notes failed safety validation");
   });
 
   it("does not call the provider when no key is configured", async () => {

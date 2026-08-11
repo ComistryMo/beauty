@@ -280,6 +280,8 @@ export type SessionPhase =
   | "fatalError";
 
 export type PostPrecheckPhase = "routineIntro" | "guiding" | "review";
+export type SpeechProvider = "local" | "minimax";
+export type SpeechPersona = "gentle" | "cheerful" | "concise";
 
 export interface SessionState {
   sessionId: string;
@@ -292,6 +294,8 @@ export interface SessionState {
   visionStatus: "idle" | "loading" | "face_ready" | "ready" | "degraded" | "failed";
   gestureEnabled: boolean;
   ttsEnabled: boolean;
+  speechProvider: SpeechProvider;
+  speechPersona: SpeechPersona;
   speechRate: 0.75 | 1 | 1.25;
   fontScale: "standard" | "large" | "x-large";
   qualityLevel: QualityLevel;

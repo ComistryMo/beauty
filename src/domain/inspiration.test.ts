@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { checkInspirationLink, compileInspirationRoutine, extractMakeupSignals } from "./inspiration";
+import { calculateScreenshotSize, checkInspirationLink, compileInspirationRoutine, extractMakeupSignals } from "./inspiration";
 import { naturalGlowRoutine, validateRoutine } from "./routine";
 
 describe("inspiration import safety boundary", () => {
+  it("preserves small screenshots and bounds large phone photos for OCR", () => {
+    expect(calculateScreenshotSize(1_170, 2_532)).toEqual({ width: 1_109, height: 2_400, resized: true });
+    const large = calculateScreenshotSize(4_032, 3_024);
+    expect(large.resized).toBe(true);
+    expect(large.width * large.height).toBeLessThanOrEqual(4_000_000);
+    expect(Math.max(large.width, large.height)).toBeLessThanOrEqual(2_400);
+    expect(calculateScreenshotSize(800, 600)).toEqual({ width: 800, height: 600, resized: false });
+  });
+
   it("accepts supported public share links without fetching them", () => {
     expect(checkInspirationLink("http://xhslink.cn/o/5H6u35zshGm#share")).toMatchObject({
       valid: true,

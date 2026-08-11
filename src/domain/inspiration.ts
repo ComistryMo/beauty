@@ -41,6 +41,7 @@ export interface InspirationAnalysis {
     requested: boolean;
     used: boolean;
     cacheHit?: boolean;
+    sharedRequest?: boolean;
     provider?: "MiniMax";
     model?: string;
     reasoning?: "none";
@@ -72,6 +73,73 @@ export interface InspirationScreenshot {
   name: string;
   type: "image/png" | "image/jpeg" | "image/webp";
   dataBase64: string;
+}
+
+const MAX_SCREENSHOT_SOURCE_BYTES = 6 * 1024 * 1024;
+const MAX_SCREENSHOT_UPLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_SCREENSHOT_PIXELS = 4_000_000;
+const MAX_SCREENSHOT_EDGE = 2_400;
+
+export function calculateScreenshotSize(width: number, height: number): { width: number; height: number; resized: boolean } {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
+    throw new Error("无法读取截图尺寸。");
+  }
+  const scale = Math.min(1, MAX_SCREENSHOT_EDGE / Math.max(width, height), Math.sqrt(MAX_SCREENSHOT_PIXELS / (width * height)));
+  return {
+    width: Math.max(1, Math.floor(width * scale)),
+    height: Math.max(1, Math.floor(height * scale)),
+    resized: scale < 1
+  };
+}
+
+function encodeBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function canvasBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return await new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("截图压缩失败。")), "image/jpeg", 0.88);
+  });
+}
+
+/** Downscale large phone photos before upload to reduce transfer and OCR time. */
+export async function prepareInspirationScreenshot(file: File): Promise<InspirationScreenshot> {
+  if (!(["image/png", "image/jpeg", "image/webp"] as string[]).includes(file.type)) {
+    throw new Error("截图只支持 PNG、JPEG 或 WebP。");
+  }
+  if (!file.size || file.size > MAX_SCREENSHOT_SOURCE_BYTES) throw new Error(`${file.name} 为空或超过 6MB。`);
+
+  let payload: Blob = file;
+  let payloadType = file.type as InspirationScreenshot["type"];
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const size = calculateScreenshotSize(bitmap.width, bitmap.height);
+      if (size.resized || file.size > MAX_SCREENSHOT_UPLOAD_BYTES) {
+        const canvas = document.createElement("canvas");
+        canvas.width = size.width;
+        canvas.height = size.height;
+        const context = canvas.getContext("2d", { alpha: false });
+        if (!context) throw new Error("浏览器无法处理截图。");
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, size.width, size.height);
+        context.drawImage(bitmap, 0, 0, size.width, size.height);
+        payload = await canvasBlob(canvas);
+        payloadType = "image/jpeg";
+      }
+    } finally {
+      bitmap.close();
+    }
+  }
+  if (payload.size > MAX_SCREENSHOT_UPLOAD_BYTES) {
+    throw new Error(`${file.name} 处理后仍超过 4MB，请先裁剪后重试。`);
+  }
+  const bytes = new Uint8Array(await payload.arrayBuffer());
+  return { name: file.name, type: payloadType, dataBase64: encodeBase64(bytes) };
 }
 
 export const capabilityLabels: Record<TutorialCapabilityId, string> = {
@@ -151,11 +219,22 @@ export async function requestInspirationImport(input: {
   screenshots?: InspirationScreenshot[];
   useLlm?: boolean;
 }): Promise<InspirationAnalysis> {
-  const response = await fetch("/api/inspiration/import", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(input)
-  });
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 75_000);
+  let response: Response;
+  try {
+    response = await fetch("/api/inspiration/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("导入处理超过 75 秒，已停止等待。请减少截图后重试。");
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
+  }
   const payload = await response.json() as {
     ok: boolean;
     analysis?: InspirationAnalysis;

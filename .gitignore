@@ -7,4 +7,6 @@ playwright-report/
 test-results/
 *.tsbuildinfo
 *.traineddata
+public/assets/audio/minimax/**/*.tmp
+public/assets/audio/minimax/manifest.json.tmp
 .DS_Store

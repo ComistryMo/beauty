@@ -16,8 +16,12 @@ const PAGE_HOSTS = new Set([
 ]);
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_IMAGE_PIXELS = 16_000_000;
+const MAX_IMAGE_EDGE = 8_000;
 const MAX_SCREENSHOTS = 3;
 const MAX_REMOTE_IMAGES = 2;
+const OCR_TIMEOUT_MS = 20_000;
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 const TOPICS = [
   { id: "prep", label: "妆前与防晒", keywords: ["妆前", "护肤", "防晒", "隔离", "乳液", "面霜"] },
@@ -85,6 +89,7 @@ async function readLimited(response, maxBytes) {
 
 async function fetchPublicPage(startUrl) {
   let current = validatePublicPageUrl(startUrl);
+  const signal = AbortSignal.timeout(12_000);
   for (let redirects = 0; redirects <= 5; redirects += 1) {
     const response = await fetch(current, {
       redirect: "manual",
@@ -93,7 +98,7 @@ async function fetchPublicPage(startUrl) {
         "accept-language": "zh-CN,zh;q=0.9",
         accept: "text/html,application/xhtml+xml"
       },
-      signal: AbortSignal.timeout(12_000)
+      signal
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
@@ -143,7 +148,7 @@ function cleanText(value, limit = 12_000) {
 
 function imageUrlsFrom(note) {
   return (Array.isArray(note.imageList) ? note.imageList : [])
-    .flatMap((image) => [image?.url, ...(Array.isArray(image?.infoList) ? image.infoList.map((item) => item?.url) : [])])
+    .flatMap((image) => [image?.url, image?.urlDefault, image?.urlPre, ...(Array.isArray(image?.infoList) ? image.infoList.map((item) => item?.url) : [])])
     .filter((value, index, values) => typeof value === "string" && values.indexOf(value) === index)
     .filter((value) => {
       try {
@@ -155,30 +160,103 @@ function imageUrlsFrom(note) {
     });
 }
 
+/** Read dimensions from the encoded header without decoding image pixels. */
+export function inspectImageBuffer(buffer) {
+  let type;
+  let width;
+  let height;
+  if (buffer.length >= 24 && buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    type = "image/png";
+    width = buffer.readUInt32BE(16);
+    height = buffer.readUInt32BE(20);
+  } else if (buffer.length >= 12 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+    type = "image/jpeg";
+    let offset = 2;
+    while (offset + 8 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < buffer.length && buffer[offset] === 0xff) offset += 1;
+      if (offset >= buffer.length) break;
+      const marker = buffer[offset++];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > buffer.length) break;
+      const segmentLength = buffer.readUInt16BE(offset);
+      const isStartOfFrame = [0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker);
+      if (isStartOfFrame && segmentLength >= 7 && offset + 7 <= buffer.length) {
+        height = buffer.readUInt16BE(offset + 3);
+        width = buffer.readUInt16BE(offset + 5);
+        break;
+      }
+      if (segmentLength < 2) break;
+      offset += segmentLength;
+    }
+  } else if (buffer.length >= 30 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") {
+    type = "image/webp";
+    const chunk = buffer.toString("ascii", 12, 16);
+    if (chunk === "VP8X") {
+      width = 1 + buffer.readUIntLE(24, 3);
+      height = 1 + buffer.readUIntLE(27, 3);
+    } else if (chunk === "VP8L" && buffer[20] === 0x2f) {
+      width = 1 + buffer[21] + ((buffer[22] & 0x3f) << 8);
+      height = 1 + (buffer[22] >> 6) + (buffer[23] << 2) + ((buffer[24] & 0x0f) << 10);
+    } else if (chunk === "VP8 " && buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
+      width = buffer.readUInt16LE(26) & 0x3fff;
+      height = buffer.readUInt16LE(28) & 0x3fff;
+    }
+  }
+  if (!type || !width || !height) throw new InspirationImportError("INVALID_IMAGE", "图片格式或尺寸信息无法识别。", 422);
+  if (width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE || width * height > MAX_IMAGE_PIXELS) {
+    throw new InspirationImportError("IMAGE_DIMENSIONS_TOO_LARGE", `图片 ${width}×${height} 超过 Demo 的安全像素限制。`, 413);
+  }
+  return { type, width, height };
+}
+
 function screenshotBuffers(items) {
   if (!Array.isArray(items)) return [];
-  return items.slice(0, MAX_SCREENSHOTS).flatMap((item, index) => {
+  return items.slice(0, MAX_SCREENSHOTS).map((item, index) => {
     const type = String(item?.type ?? "");
     const encoded = String(item?.dataBase64 ?? "");
-    if (!/^image\/(png|jpeg|webp)$/.test(type) || !/^[A-Za-z0-9+/=]+$/.test(encoded)) return [];
+    if (!/^image\/(png|jpeg|webp)$/.test(type) || !/^[A-Za-z0-9+/=]+$/.test(encoded)) {
+      throw new InspirationImportError("INVALID_SCREENSHOT", `截图 ${index + 1} 的格式无效。`, 422);
+    }
     const buffer = Buffer.from(encoded, "base64");
-    if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) return [];
-    return [{ buffer, type, label: cleanText(item?.name, 80) || `用户截图 ${index + 1}`, origin: "user_screenshot" }];
+    if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) {
+      throw new InspirationImportError("INVALID_SCREENSHOT", `截图 ${index + 1} 为空或超过 6MB。`, 413);
+    }
+    const info = inspectImageBuffer(buffer);
+    if (info.type !== type) throw new InspirationImportError("SCREENSHOT_TYPE_MISMATCH", `截图 ${index + 1} 的扩展类型与真实内容不一致。`, 422);
+    return { buffer, type: info.type, width: info.width, height: info.height, label: cleanText(item?.name, 80) || `用户截图 ${index + 1}`, origin: "user_screenshot" };
   });
 }
 
-async function fetchImage(url) {
-  const parsed = new URL(url);
-  if (!/^https?:$/.test(parsed.protocol) || !isImageHost(parsed.hostname)) throw new Error("blocked image host");
-  const response = await fetch(parsed, {
-    headers: { "user-agent": MOBILE_USER_AGENT, referer: "https://www.xiaohongshu.com/", accept: "image/*" },
-    signal: AbortSignal.timeout(6_000)
-  });
-  if (!response.ok || !(response.headers.get("content-type") ?? "").startsWith("image/")) throw new Error(`image HTTP ${response.status}`);
-  return {
-    buffer: await readLimited(response, MAX_IMAGE_BYTES),
-    type: (response.headers.get("content-type") ?? "image/jpeg").split(";")[0]
-  };
+async function fetchImage(startUrl) {
+  let current = new URL(startUrl);
+  const signal = AbortSignal.timeout(6_000);
+  for (let redirects = 0; redirects <= 3; redirects += 1) {
+    if (!/^https?:$/.test(current.protocol) || !isImageHost(current.hostname)) throw new Error("blocked image host");
+    const response = await fetch(current, {
+      redirect: "manual",
+      headers: { "user-agent": MOBILE_USER_AGENT, referer: "https://www.xiaohongshu.com/", accept: "image/*" },
+      signal
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error("image redirect missing location");
+      const next = new URL(location, current);
+      if (!/^https?:$/.test(next.protocol) || !isImageHost(next.hostname)) throw new Error("blocked image redirect");
+      current = next;
+      continue;
+    }
+    const declaredType = (response.headers.get("content-type") ?? "").split(";")[0].toLowerCase().replace("image/jpg", "image/jpeg");
+    if (!response.ok || !declaredType.startsWith("image/")) throw new Error(`image HTTP ${response.status}`);
+    const buffer = await readLimited(response, MAX_IMAGE_BYTES);
+    const info = inspectImageBuffer(buffer);
+    if (declaredType !== info.type) throw new Error("image content-type mismatch");
+    return { buffer, ...info };
+  }
+  throw new Error("too many image redirects");
 }
 
 async function getOcrWorker() {
@@ -199,14 +277,35 @@ async function getOcrWorker() {
 
 function recognizeBuffer(buffer, label, origin) {
   const job = async () => {
-    const worker = await getOcrWorker();
-    const { data } = await worker.recognize(buffer);
-    return {
-      label,
-      origin,
-      text: cleanText(data.text, 4_000),
-      confidence: Math.max(0, Math.min(100, Math.round(data.confidence ?? 0)))
-    };
+    const workerPromise = ocrWorkerPromise ?? getOcrWorker();
+    const worker = await workerPromise;
+    let timeout;
+    try {
+      const { data } = await Promise.race([
+        worker.recognize(buffer),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => {
+            const error = new Error("OCR timed out");
+            error.code = "OCR_TIMEOUT";
+            reject(error);
+          }, OCR_TIMEOUT_MS);
+        })
+      ]);
+      return {
+        label,
+        origin,
+        text: cleanText(data.text, 4_000),
+        confidence: Math.max(0, Math.min(100, Math.round(data.confidence ?? 0)))
+      };
+    } catch (error) {
+      if (error?.code === "OCR_TIMEOUT") {
+        await worker.terminate().catch(() => undefined);
+        if (ocrWorkerPromise === workerPromise) ocrWorkerPromise = undefined;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
   };
   const queued = ocrQueue.then(job, job);
   ocrQueue = queued.then(() => undefined, () => undefined);
@@ -238,14 +337,15 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
   const imageErrors = [];
 
   if (ocrInputs.length < MAX_SCREENSHOTS) {
-    for (const [index, imageUrl] of imageUrlsFrom(note).slice(0, MAX_REMOTE_IMAGES).entries()) {
-      try {
-        const image = await fetchImage(imageUrl);
-        ocrInputs.push({ ...image, label: `帖子图片 ${index + 1}`, origin: "linked_image" });
-      } catch {
-        imageErrors.push(`帖子图片 ${index + 1} 暂时无法下载，已继续使用公开正文。`);
+    const remaining = Math.min(MAX_REMOTE_IMAGES, MAX_SCREENSHOTS - ocrInputs.length);
+    const candidates = imageUrlsFrom(note).slice(0, remaining);
+    const downloaded = await Promise.allSettled(candidates.map((imageUrl) => fetchImage(imageUrl)));
+    for (const [index, result] of downloaded.entries()) {
+      if (result.status === "fulfilled") {
+        ocrInputs.push({ ...result.value, label: `帖子图片 ${index + 1}`, origin: "linked_image" });
+      } else {
+        imageErrors.push(`帖子图片 ${index + 1} 暂时无法下载或未通过图片校验，已继续使用公开正文。`);
       }
-      if (ocrInputs.length >= MAX_SCREENSHOTS) break;
     }
   }
 
@@ -279,6 +379,7 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
         requested: true,
         used: result.used,
         cacheHit: result.cacheHit ?? false,
+        sharedRequest: result.sharedRequest ?? false,
         provider: result.provider,
         model: result.model,
         reasoning: result.reasoning,

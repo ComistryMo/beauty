@@ -5,6 +5,9 @@ const MODEL = "MiniMax-M3";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 20;
 const MAX_LLM_IMAGE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_CALLS_PER_HOUR = 6;
+const MAX_CONFIGURED_CALLS_PER_HOUR = 60;
+const BUDGET_WINDOW_MS = 60 * 60 * 1000;
 const CAPABILITIES = [
   "caption.show",
   "tts.speak",
@@ -22,6 +25,8 @@ const SLOT_CAPABILITIES = {
 };
 const SLOTS = Object.keys(SLOT_CAPABILITIES);
 const cache = new Map();
+const inFlight = new Map();
+const callHistory = new Map();
 
 function trim(value, max) {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
@@ -49,6 +54,28 @@ function fromCache(key) {
 function putCache(key, value) {
   cache.set(key, { createdAt: Date.now(), value: structuredClone(value) });
   while (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
+}
+
+function keyFingerprint(apiKey) {
+  return createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+}
+
+function callsPerHour(options) {
+  const configured = Number(options.maxCallsPerHour ?? process.env.MINIMAX_MAX_CALLS_PER_HOUR ?? DEFAULT_MAX_CALLS_PER_HOUR);
+  if (!Number.isInteger(configured) || configured < 1) return DEFAULT_MAX_CALLS_PER_HOUR;
+  return Math.min(configured, MAX_CONFIGURED_CALLS_PER_HOUR);
+}
+
+function reserveProviderCall(fingerprint, limit) {
+  const now = Date.now();
+  const recent = (callHistory.get(fingerprint) ?? []).filter((timestamp) => now - timestamp < BUDGET_WINDOW_MS);
+  if (recent.length >= limit) {
+    callHistory.set(fingerprint, recent);
+    return false;
+  }
+  recent.push(now);
+  callHistory.set(fingerprint, recent);
+  return true;
 }
 
 function buildTool() {
@@ -156,22 +183,21 @@ function validatePlan(raw, allowedEvidenceIds) {
   const title = trim(raw.title, 48);
   const summary = trim(raw.summary, 160);
   if (!title || !summary || prohibited.test(title) || prohibited.test(summary)) throw new Error("MiniMax plan title or summary failed validation");
+  const safetyNotes = (Array.isArray(raw.safety_notes) ? raw.safety_notes : []).map((item) => trim(item, 120)).filter(Boolean).slice(0, 5);
+  const uncertaintyNotes = (Array.isArray(raw.uncertainty_notes) ? raw.uncertainty_notes : []).map((item) => trim(item, 120)).filter(Boolean).slice(0, 5);
+  if ([...safetyNotes, ...uncertaintyNotes].some((value) => prohibited.test(value))) {
+    throw new Error("MiniMax plan notes failed safety validation");
+  }
   return {
     title,
     summary,
     modules,
-    safetyNotes: (Array.isArray(raw.safety_notes) ? raw.safety_notes : []).map((item) => trim(item, 120)).filter(Boolean).slice(0, 5),
-    uncertaintyNotes: (Array.isArray(raw.uncertainty_notes) ? raw.uncertainty_notes : []).map((item) => trim(item, 120)).filter(Boolean).slice(0, 5)
+    safetyNotes,
+    uncertaintyNotes
   };
 }
 
-export async function createMinimaxTutorialPlan(input, options = {}) {
-  const apiKey = options.apiKey ?? process.env.MINIMAX_API_KEY;
-  if (!apiKey) return { used: false, reason: "MINIMAX_API_KEY 未配置。" };
-  const key = cacheKey(input);
-  const cached = fromCache(key);
-  if (cached) return { ...cached, cacheHit: true };
-
+async function requestTutorialPlan(input, apiKey, fetchImpl) {
   const content = [{ type: "input_text", text: buildPrompt(input) }];
   if (input.image?.buffer?.length && input.image.buffer.length <= MAX_LLM_IMAGE_BYTES) {
     content.push({
@@ -182,7 +208,7 @@ export async function createMinimaxTutorialPlan(input, options = {}) {
       }
     });
   }
-  const response = await (options.fetchImpl ?? fetch)(ENDPOINT, {
+  const response = await fetchImpl(ENDPOINT, {
     method: "POST",
     headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
     body: JSON.stringify({
@@ -216,6 +242,33 @@ export async function createMinimaxTutorialPlan(input, options = {}) {
     } : undefined,
     plan
   };
-  putCache(key, value);
   return value;
+}
+
+export async function createMinimaxTutorialPlan(input, options = {}) {
+  const apiKey = options.apiKey ?? process.env.MINIMAX_API_KEY;
+  if (!apiKey) return { used: false, reason: "MINIMAX_API_KEY 未配置。" };
+
+  const fingerprint = keyFingerprint(apiKey);
+  const key = `${fingerprint}:${cacheKey(input)}`;
+  const cached = fromCache(key);
+  if (cached) return { ...cached, cacheHit: true };
+
+  const pending = inFlight.get(key);
+  if (pending) return { ...(await pending), sharedRequest: true };
+
+  const limit = callsPerHour(options);
+  if (!reserveProviderCall(fingerprint, limit)) {
+    return { used: false, reason: `MiniMax 测试额度已达到每小时 ${limit} 次上限。` };
+  }
+
+  const request = requestTutorialPlan(input, apiKey, options.fetchImpl ?? fetch);
+  inFlight.set(key, request);
+  try {
+    const value = await request;
+    putCache(key, value);
+    return value;
+  } finally {
+    if (inFlight.get(key) === request) inFlight.delete(key);
+  }
 }

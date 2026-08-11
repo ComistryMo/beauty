@@ -51,6 +51,14 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
     if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
   });
 
+  // iPhone Safari is sensitive to leaving an acquired camera stream detached
+  // while a large model initializes. Delay the model and prove that the live
+  // mirror is already mounted and playing before Face Landmarker is ready.
+  await page.route("**/assets/models/face_landmarker.task", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await route.continue();
+  });
+
   const faceModel = page.waitForResponse(
     (response) => response.url().endsWith("/assets/models/face_landmarker.task") && response.ok(),
     { timeout: 60_000 }
@@ -62,6 +70,10 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
 
   await page.goto("/");
   await page.getByRole("button", { name: "同意并开启镜子" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "正在加载本地分析" })).toBeVisible();
+  await expect
+    .poll(() => page.locator(".camera-video").evaluate((video: HTMLVideoElement) => video.videoWidth))
+    .toBe(640);
   await Promise.all([faceModel, wasm]);
   const preflightHeading = page.getByRole("heading", { level: 1, name: "调整画面" });
   await expect(preflightHeading).toBeVisible({ timeout: 60_000 });
@@ -158,7 +170,7 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   expect(offOriginRequests).toEqual([]);
 });
 
-test("拒绝摄像头权限时自动进入不阻断的无相机教程", async ({ page }) => {
+test("拒绝摄像头权限时说明原因并允许重试或使用无相机教程", async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
@@ -172,7 +184,49 @@ test("拒绝摄像头权限时自动进入不阻断的无相机教程", async ({
 
   await page.goto("/");
   await page.getByRole("button", { name: "同意并开启镜子" }).click();
-  await expect(page.getByRole("heading", { level: 1, name: "银龄自然气色妆" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "无界妆伴" })).toBeVisible();
   await expect(page.getByText(/摄像头权限未开启/)).toBeVisible();
-  await expect(page.getByText("无相机教程", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "同意并开启镜子" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: /不用摄像头/ })).toBeEnabled();
+});
+
+test("缺少本地视觉 API 时仍保留实时镜面并进入按钮教程", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "OffscreenCanvas", { configurable: true, value: undefined });
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 480;
+          canvas.height = 640;
+          const context = canvas.getContext("2d")!;
+          context.fillStyle = "#d9b29b";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          const stream = canvas.captureStream(15);
+          const track = stream.getVideoTracks()[0];
+          let tick = 0;
+          const timer = window.setInterval(() => {
+            context.fillStyle = tick++ % 2 ? "#d9b29b" : "#d8b19a";
+            context.fillRect(0, 0, 1, 1);
+          }, 66);
+          track.addEventListener("ended", () => window.clearInterval(timer), { once: true });
+          (window as Window & { __mirrorTrack: MediaStreamTrack }).__mirrorTrack = track;
+          return stream;
+        }
+      }
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "同意并开启镜子" })).toBeEnabled();
+  await page.getByRole("button", { name: "同意并开启镜子" }).click();
+
+  await expect(page.getByRole("heading", { level: 1, name: "银龄自然气色妆" })).toBeVisible();
+  await expect(page.getByText(/已保留实时镜面并切换为按钮教程/)).toBeVisible();
+  await expect.poll(() => page.locator(".camera-video").evaluate((video: HTMLVideoElement) => video.videoHeight)).toBe(640);
+
+  await page.getByRole("button", { name: "退出" }).click();
+  await page.getByRole("button", { name: "退出并清理" }).click();
+  await expect.poll(() => page.evaluate(() => (window as Window & { __mirrorTrack: MediaStreamTrack }).__mirrorTrack.readyState)).toBe("ended");
 });

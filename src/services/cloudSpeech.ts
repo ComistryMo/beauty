@@ -1,0 +1,272 @@
+import type { SpeechPersona } from "../domain/types";
+
+export interface CloudSpeechRequest {
+  routineId: string;
+  routineVersion: string;
+  stepId: string;
+  text: string;
+  persona: SpeechPersona;
+}
+
+export interface CloudSpeechStatus {
+  configLoaded: boolean;
+  dynamicAvailable: boolean;
+  fixedAssetCount: number;
+  model?: string;
+  loading: boolean;
+  speaking: boolean;
+  paused: boolean;
+  error?: string;
+}
+
+interface SpeechConfig {
+  dynamicAvailable: boolean;
+  model: string;
+  fixedRoutine: {
+    routineId: string;
+    routineVersion: string;
+    assets: Array<{ persona: SpeechPersona; stepId: string; path: string }>;
+  };
+}
+
+const EMPTY_STATUS: CloudSpeechStatus = {
+  configLoaded: false,
+  dynamicAvailable: false,
+  fixedAssetCount: 0,
+  loading: false,
+  speaking: false,
+  paused: false
+};
+const MAX_CACHED_CLIPS = 18;
+
+export class CloudSpeechService {
+  private readonly audio: HTMLAudioElement;
+  private readonly statusCallback?: (status: CloudSpeechStatus) => void;
+  private readonly urlApi: Pick<typeof URL, "createObjectURL" | "revokeObjectURL">;
+  private readonly clips = new Map<string, Promise<string>>();
+  private readonly clipUrls = new Map<string, string>();
+  private readonly objectUrls = new Set<string>();
+  private config?: SpeechConfig;
+  private status: CloudSpeechStatus = { ...EMPTY_STATUS };
+  private requestGeneration = 0;
+  private activeRequest?: CloudSpeechRequest;
+  private activeRate = 1;
+  private disposed = false;
+
+  constructor(
+    statusCallback?: (status: CloudSpeechStatus) => void,
+    audio = new Audio(),
+    urlApi: Pick<typeof URL, "createObjectURL" | "revokeObjectURL"> = URL
+  ) {
+    this.statusCallback = statusCallback;
+    this.audio = audio;
+    this.urlApi = urlApi;
+    this.audio.preload = "auto";
+    this.audio.preservesPitch = true;
+    this.audio.addEventListener("play", this.handlePlay);
+    this.audio.addEventListener("pause", this.handlePause);
+    this.audio.addEventListener("ended", this.handleEnded);
+    this.audio.addEventListener("error", this.handleAudioError);
+  }
+
+  async initialize(fetchImpl: typeof fetch = fetch): Promise<void> {
+    try {
+      const response = await fetchImpl("/api/speech/config", {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(5_000)
+      });
+      const payload = await response.json() as { ok?: boolean; config?: SpeechConfig };
+      if (!response.ok || !payload.ok || !payload.config) throw new Error("AI 语音配置不可用。");
+      this.config = payload.config;
+      this.setStatus({
+        configLoaded: true,
+        dynamicAvailable: payload.config.dynamicAvailable,
+        fixedAssetCount: payload.config.fixedRoutine.assets.length,
+        model: payload.config.model,
+        error: undefined
+      });
+    } catch {
+      this.config = undefined;
+      this.setStatus({ configLoaded: true, dynamicAvailable: false, fixedAssetCount: 0, error: "AI 语音服务不可用，已保留设备语音。" });
+    }
+  }
+
+  canSpeak(request: CloudSpeechRequest): boolean {
+    if (!this.config) return false;
+    if (this.isFixedRoutine(request)) return Boolean(this.fixedAsset(request));
+    return this.config.dynamicAvailable && /^inspiration-/i.test(request.routineId);
+  }
+
+  async unlock(): Promise<void> {
+    if (this.disposed) return;
+    const wave = new Uint8Array([82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,100,97,116,97,0,0,0,0]);
+    const url = this.urlApi.createObjectURL(new Blob([wave], { type: "audio/wav" }));
+    try {
+      this.audio.volume = 0;
+      this.audio.src = url;
+      await this.audio.play();
+      this.audio.pause();
+      this.audio.removeAttribute("src");
+      this.audio.load();
+    } catch {
+      // Some browsers reject silent unlock. The first explicit replay button
+      // remains a user-gesture path and local TTS remains available.
+    } finally {
+      this.audio.volume = 1;
+      this.urlApi.revokeObjectURL(url);
+    }
+  }
+
+  async speak(request: CloudSpeechRequest, playbackRate: number, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+    if (!this.canSpeak(request) || this.disposed) return false;
+    const generation = ++this.requestGeneration;
+    this.audio.pause();
+    this.activeRequest = request;
+    this.activeRate = playbackRate;
+    this.setStatus({ loading: true, speaking: false, paused: false, error: undefined });
+    try {
+      const source = await this.loadClip(request, fetchImpl);
+      if (generation !== this.requestGeneration || this.disposed) return false;
+      this.audio.src = source;
+      this.audio.playbackRate = playbackRate;
+      await this.audio.play();
+      this.setStatus({ loading: false, speaking: true, paused: false, error: undefined });
+      return true;
+    } catch (error) {
+      if (generation !== this.requestGeneration || this.disposed) return false;
+      this.setStatus({
+        loading: false,
+        speaking: false,
+        paused: false,
+        error: error instanceof Error ? error.message : "AI 语音播放失败。"
+      });
+      return false;
+    }
+  }
+
+  async replay(fetchImpl: typeof fetch = fetch): Promise<boolean> {
+    return this.activeRequest ? this.speak(this.activeRequest, this.activeRate, fetchImpl) : false;
+  }
+
+  pause(): void {
+    if (!this.audio.paused) this.audio.pause();
+  }
+
+  async resume(): Promise<boolean> {
+    if (!this.audio.src || !this.audio.paused || this.audio.ended) return false;
+    try {
+      await this.audio.play();
+      return true;
+    } catch {
+      this.setStatus({ error: "浏览器阻止了自动继续，请点“重播”。" });
+      return false;
+    }
+  }
+
+  cancel(): void {
+    this.requestGeneration += 1;
+    this.audio.pause();
+    this.audio.removeAttribute("src");
+    this.audio.load();
+    this.setStatus({ loading: false, speaking: false, paused: false });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancel();
+    this.audio.removeEventListener("play", this.handlePlay);
+    this.audio.removeEventListener("pause", this.handlePause);
+    this.audio.removeEventListener("ended", this.handleEnded);
+    this.audio.removeEventListener("error", this.handleAudioError);
+    for (const url of this.objectUrls) this.urlApi.revokeObjectURL(url);
+    this.objectUrls.clear();
+    this.clips.clear();
+    this.clipUrls.clear();
+  }
+
+  private isFixedRoutine(request: CloudSpeechRequest): boolean {
+    return Boolean(this.config && request.routineId === this.config.fixedRoutine.routineId && request.routineVersion === this.config.fixedRoutine.routineVersion);
+  }
+
+  private fixedAsset(request: CloudSpeechRequest) {
+    return this.config?.fixedRoutine.assets.find((asset) => asset.persona === request.persona && asset.stepId === request.stepId);
+  }
+
+  private clipKey(request: CloudSpeechRequest): string {
+    return `${request.routineId}\u0000${request.routineVersion}\u0000${request.stepId}\u0000${request.persona}\u0000${request.text}`;
+  }
+
+  private loadClip(request: CloudSpeechRequest, fetchImpl: typeof fetch): Promise<string> {
+    const key = this.clipKey(request);
+    const existing = this.clips.get(key);
+    if (existing) return existing;
+    const promise = this.fetchClip(request, fetchImpl)
+      .then((url) => {
+        this.rememberClip(key, url);
+        return url;
+      })
+      .catch((error) => {
+        this.clips.delete(key);
+        throw error;
+      });
+    this.clips.set(key, promise);
+    return promise;
+  }
+
+  private async fetchClip(request: CloudSpeechRequest, fetchImpl: typeof fetch): Promise<string> {
+    const fixed = this.isFixedRoutine(request) ? this.fixedAsset(request) : undefined;
+    const response = fixed
+      ? await fetchImpl(fixed.path, { headers: { accept: "audio/mpeg" }, signal: AbortSignal.timeout(25_000) })
+      : await fetchImpl("/api/speech/synthesize", {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "audio/mpeg" },
+          body: JSON.stringify(request),
+          signal: AbortSignal.timeout(25_000)
+        });
+    if (!response.ok) {
+      let message = "AI 语音暂时不可用，请使用设备语音。";
+      try {
+        const payload = await response.json() as { error?: { message?: string } };
+        if (payload.error?.message) message = payload.error.message;
+      } catch {
+        // Audio/static responses do not necessarily contain JSON errors.
+      }
+      throw new Error(message);
+    }
+    const declared = Number(response.headers.get("content-length") || 0);
+    if (declared > 4 * 1024 * 1024) throw new Error("AI 语音文件超过安全大小限制。");
+    const blob = await response.blob();
+    if (!blob.size || blob.size > 4 * 1024 * 1024 || !/^audio\//i.test(blob.type)) {
+      throw new Error("AI 语音文件格式异常。");
+    }
+    const url = this.urlApi.createObjectURL(blob);
+    this.objectUrls.add(url);
+    return url;
+  }
+
+  private rememberClip(key: string, url: string): void {
+    this.clipUrls.delete(key);
+    this.clipUrls.set(key, url);
+    if (this.clipUrls.size <= MAX_CACHED_CLIPS) return;
+    for (const [oldestKey, oldestUrl] of this.clipUrls) {
+      if (oldestUrl === this.audio.src) continue;
+      this.clipUrls.delete(oldestKey);
+      this.clips.delete(oldestKey);
+      this.objectUrls.delete(oldestUrl);
+      this.urlApi.revokeObjectURL(oldestUrl);
+      if (this.clipUrls.size <= MAX_CACHED_CLIPS) break;
+    }
+  }
+
+  private setStatus(patch: Partial<CloudSpeechStatus>): void {
+    this.status = { ...this.status, ...patch };
+    this.statusCallback?.({ ...this.status });
+  }
+
+  private handlePlay = () => this.setStatus({ loading: false, speaking: true, paused: false });
+  private handlePause = () => {
+    if (!this.audio.ended && this.audio.currentTime > 0) this.setStatus({ speaking: false, paused: true });
+  };
+  private handleEnded = () => this.setStatus({ loading: false, speaking: false, paused: false });
+  private handleAudioError = () => this.setStatus({ loading: false, speaking: false, paused: false, error: "AI 语音解码失败，已保留字幕。" });
+}

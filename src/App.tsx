@@ -10,6 +10,7 @@ import {
 import CameraStage from "./components/CameraStage";
 import {
   CameraStartingScreen,
+  CameraStartingPanel,
   CompletedScreen,
   ConsentScreen,
   ExitDialog,
@@ -29,13 +30,20 @@ import type {
   QualityLevel,
   RoutineSpec,
   RuntimeTargetZone,
+  SessionState,
   SessionPhase,
+  StepSpec,
   VisionFrameResult,
   VisionSnapshot,
   WorkerErrorCode
 } from "./domain/types";
 import { CameraService, detectCameraCapability, mapCameraError } from "./services/camera";
 import { SpeechService, type SpeechStatus } from "./services/speech";
+import {
+  CloudSpeechService,
+  type CloudSpeechRequest,
+  type CloudSpeechStatus
+} from "./services/cloudSpeech";
 import { createInitialSession, createSessionId, sessionReducer } from "./state/session";
 import { FramePump } from "./vision/FramePump";
 import { boundingBoxPacked, buildTargetZones, interactionPointForStep, unpackLandmarks } from "./vision/geometry";
@@ -47,6 +55,7 @@ import { LandmarkSmoother } from "./vision/smoothing";
 import { VisionWorkerClient } from "./vision/VisionWorkerClient";
 
 const LIVE_PHASES = new Set<SessionPhase>([
+  "cameraStarting",
   "precheck",
   "routineIntro",
   "fallbackTutorial",
@@ -71,6 +80,24 @@ const EMPTY_SPEECH_STATUS: SpeechStatus = {
   speaking: false,
   paused: false
 };
+const EMPTY_CLOUD_SPEECH_STATUS: CloudSpeechStatus = {
+  configLoaded: false,
+  dynamicAvailable: false,
+  fixedAssetCount: 0,
+  loading: false,
+  speaking: false,
+  paused: false
+};
+
+function cloudSpeechRequest(routine: RoutineSpec, step: StepSpec, persona: SessionState["speechPersona"]): CloudSpeechRequest {
+  return {
+    routineId: routine.id,
+    routineVersion: routine.version,
+    stepId: step.id,
+    text: step.ttsText,
+    persona
+  };
+}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -101,6 +128,7 @@ export default function App() {
   const [preflightAnnouncement, setPreflightAnnouncement] = useState(EMPTY_PREFLIGHT_ANNOUNCEMENT);
   const [gesture, setGesture] = useState<GestureState>(initialGestureState);
   const [speechStatus, setSpeechStatus] = useState<SpeechStatus>(EMPTY_SPEECH_STATUS);
+  const [cloudSpeechStatus, setCloudSpeechStatus] = useState<CloudSpeechStatus>(EMPTY_CLOUD_SPEECH_STATUS);
   const [stableProgress, setStableProgress] = useState(0);
   const [workerEpoch, setWorkerEpoch] = useState(0);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
@@ -119,6 +147,7 @@ export default function App() {
   const workerRef = useRef<VisionWorkerClient | undefined>(undefined);
   const framePumpRef = useRef<FramePump | undefined>(undefined);
   const speechRef = useRef<SpeechService | undefined>(undefined);
+  const cloudSpeechRef = useRef<CloudSpeechService | undefined>(undefined);
   const guidanceTrackerRef = useRef(new GuidanceTracker());
   const faceSmootherRef = useRef(new LandmarkSmoother());
   const handSmootherRef = useRef(new LandmarkSmoother({ minAlpha: 0.42, maxAlpha: 0.92 }));
@@ -131,6 +160,7 @@ export default function App() {
   const faceReadyRef = useRef(false);
   const lastSpokenKeyRef = useRef("");
   const speechStatusRef = useRef<SpeechStatus>(EMPTY_SPEECH_STATUS);
+  const cloudSpeechStatusRef = useRef<CloudSpeechStatus>(EMPTY_CLOUD_SPEECH_STATUS);
   const resumeSpeechAfterExitRef = useRef(false);
   const exitReturnFocusRef = useRef<HTMLElement | null>(null);
   const hiddenTimerRef = useRef<number | undefined>(undefined);
@@ -143,6 +173,7 @@ export default function App() {
   const cleanupRef = useRef<(updateView?: boolean) => void>(() => undefined);
   const startWorkerRef = useRef<(sessionId: string, preferGpu: boolean) => void>(() => undefined);
   const enterFallbackRef = useRef<(reason: string) => void>(() => undefined);
+  const enterMirrorFallbackRef = useRef<(reason: string) => void>(() => undefined);
 
   const displayPhase = state.phase === "exiting" ? state.resumePhase : state.phase;
   const currentStep = activeRoutine.steps[
@@ -193,6 +224,7 @@ export default function App() {
       cameraRef.current.stop();
       uiFrameMonitorRef.current.stop();
       speechRef.current?.cancel();
+      cloudSpeechRef.current?.cancel();
       resumeSpeechAfterExitRef.current = false;
       lastSpokenKeyRef.current = "";
       stepEnteredAtRef.current = performance.now();
@@ -226,6 +258,7 @@ export default function App() {
     const current = stateRef.current;
     if (current.phase !== "guiding" && current.phase !== "paused" && current.phase !== "fallbackTutorial") return;
     speechRef.current?.cancel();
+    cloudSpeechRef.current?.cancel();
     if (source === "manual") {
       const locked = enterGestureCooldown(gestureRef.current, performance.now());
       gestureRef.current = locked;
@@ -434,7 +467,7 @@ export default function App() {
     const decision = governor.evaluate(metrics, uiFrameMonitorRef.current.p95());
     if (!decision.changed) return;
     if (decision.quality === "static") {
-      enterFallbackRef.current(decision.reason ?? "设备负载较高，已关闭实时分析。");
+      enterMirrorFallbackRef.current(decision.reason ?? "设备负载较高，已关闭实时分析；镜面和按钮教程仍可使用。");
       return;
     }
     dispatch({ type: "SET_QUALITY", quality: decision.quality, notice: decision.reason });
@@ -475,7 +508,7 @@ export default function App() {
           startWorkerRef.current(activeSessionRef.current, false);
           return;
         }
-        enterFallbackRef.current("实时分析连续失败，已关闭摄像头并切换到无相机教程。");
+        enterMirrorFallbackRef.current("实时分析连续失败，已保留镜面并切换到按钮教程。");
         return;
       }
       if (recoverable) {
@@ -488,7 +521,7 @@ export default function App() {
         startWorkerRef.current(activeSessionRef.current, false);
         return;
       }
-      enterFallbackRef.current("实时分析连续失败，已关闭摄像头并切换到无相机教程。");
+      enterMirrorFallbackRef.current("实时分析连续失败，已保留镜面并切换到按钮教程。");
     },
     [clearHandDerivedView]
   );
@@ -553,7 +586,28 @@ export default function App() {
   );
   enterFallbackRef.current = enterFallback;
 
+  const enterMirrorFallback = useCallback(
+    (reason: string) => {
+      framePumpRef.current?.stop();
+      framePumpRef.current = undefined;
+      workerRef.current?.dispose();
+      workerRef.current = undefined;
+      faceReadyRef.current = false;
+      uiFrameMonitorRef.current.stop();
+      resetVisionView();
+      dispatch({ type: "USE_MIRROR_FALLBACK", reason });
+      setWorkerEpoch((value) => value + 1);
+    },
+    [resetVisionView]
+  );
+  enterMirrorFallbackRef.current = enterMirrorFallback;
+
   const startCamera = useCallback(async () => {
+    const capability = detectCameraCapability();
+    if (!capability.available) {
+      dispatch({ type: "SET_ERROR", error: capability.message });
+      return;
+    }
     cleanupSession();
     const sessionId = createSessionId();
     activeSessionRef.current = sessionId;
@@ -564,7 +618,8 @@ export default function App() {
     try {
       const nextStream = await cameraRef.current.request(() => {
         if (sessionId !== activeSessionRef.current) return;
-        enterFallbackRef.current("摄像头连接已中断，已安全切换到无相机教程。");
+        cleanupRef.current();
+        dispatch({ type: "RESET", notice: "摄像头连接已中断。请检查 Safari 网站权限或相机占用后重试，也可以使用无相机教程。" });
       });
       if (sessionId !== activeSessionRef.current || !mountedRef.current) {
         nextStream.getTracks().forEach((track) => track.stop());
@@ -572,12 +627,19 @@ export default function App() {
       }
       setStream(nextStream);
       dispatch({ type: "CAMERA_GRANTED" });
-      uiFrameMonitorRef.current.start();
-      startWorkerRef.current(sessionId, true);
+      if (capability.visionAvailable) {
+        uiFrameMonitorRef.current.start();
+        startWorkerRef.current(sessionId, true);
+      } else {
+        enterMirrorFallbackRef.current(
+          `当前 Safari 缺少 ${capability.missingVisionFeatures.join("、")}；已保留实时镜面并切换为按钮教程。`
+        );
+      }
     } catch (error) {
       if (sessionId !== activeSessionRef.current) return;
       const failure = mapCameraError(error);
-      enterFallbackRef.current(`${failure.title}：${failure.message}`);
+      cleanupSession();
+      dispatch({ type: "RESET", notice: `${failure.title}：${failure.message}` });
     }
   }, [cleanupSession]);
 
@@ -589,7 +651,9 @@ export default function App() {
   const requestExit = useCallback(() => {
     exitReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     resumeSpeechAfterExitRef.current =
-      speechStatusRef.current.speaking || speechStatusRef.current.paused;
+      stateRef.current.speechProvider === "minimax"
+        ? cloudSpeechStatusRef.current.speaking || cloudSpeechStatusRef.current.paused
+        : speechStatusRef.current.speaking || speechStatusRef.current.paused;
     const locked = enterGestureCooldown(gestureRef.current, performance.now());
     gestureRef.current = locked;
     setGesture(locked);
@@ -611,7 +675,10 @@ export default function App() {
     dispatch({ type: "CANCEL_EXIT" });
     window.setTimeout(() => {
       exitReturnFocusRef.current?.focus();
-      if (shouldResumeSpeech) speechRef.current?.resume();
+      if (shouldResumeSpeech) {
+        if (stateRef.current.speechProvider === "minimax") void cloudSpeechRef.current?.resume();
+        else speechRef.current?.resume();
+      }
       resumeSpeechAfterExitRef.current = false;
       if (shouldResumeVision) {
         uiFrameMonitorRef.current.start();
@@ -632,6 +699,7 @@ export default function App() {
 
   const previousStep = useCallback(() => {
     speechRef.current?.cancel();
+    cloudSpeechRef.current?.cancel();
     const locked = enterGestureCooldown(gestureRef.current, performance.now());
     gestureRef.current = locked;
     setGesture(locked);
@@ -640,6 +708,46 @@ export default function App() {
 
   const stopSpeech = useCallback(() => {
     speechRef.current?.cancel();
+    cloudSpeechRef.current?.cancel();
+  }, []);
+
+  const replaySpeech = useCallback(() => {
+    const current = stateRef.current;
+    const routine = activeRoutineRef.current;
+    const step = current.phase === "review"
+      ? routine.steps[routine.steps.length - 1]
+      : routine.steps[Math.min(current.currentStepIndex, routine.steps.length - 1)];
+    if (!current.ttsEnabled || !step) return;
+    if (current.speechProvider === "minimax") {
+      const request = cloudSpeechRequest(routine, step, current.speechPersona);
+      if (cloudSpeechRef.current?.canSpeak(request)) {
+        void cloudSpeechRef.current.speak(request, current.speechRate).then((played) => {
+          const latest = stateRef.current;
+          const latestRoutine = activeRoutineRef.current;
+          const latestStep = latest.phase === "review"
+            ? latestRoutine.steps[latestRoutine.steps.length - 1]
+            : latestRoutine.steps[Math.min(latest.currentStepIndex, latestRoutine.steps.length - 1)];
+          if (
+            !played &&
+            mountedRef.current &&
+            latest.ttsEnabled &&
+            latestRoutine.id === routine.id &&
+            latestRoutine.version === routine.version &&
+            latestStep?.id === step.id
+          ) {
+            const localPlayed = speechRef.current?.speak(step.ttsText, current.speechRate) === true;
+            dispatch({
+              type: "SET_NOTICE",
+              notice: localPlayed
+                ? "AI 语音暂时不可用，本步已改用设备语音。"
+                : "AI 语音暂时不可用；请阅读持续字幕，仍可继续教程。"
+            });
+          }
+        });
+        return;
+      }
+    }
+    speechRef.current?.speak(step.ttsText, current.speechRate);
   }, []);
 
   const togglePause = useCallback(() => {
@@ -648,7 +756,10 @@ export default function App() {
       dispatch({ type: "RESUME" });
       uiFrameMonitorRef.current.start();
       framePumpRef.current?.start();
-      if (current.ttsEnabled) speechRef.current?.resume();
+      if (current.ttsEnabled) {
+        if (current.speechProvider === "minimax") void cloudSpeechRef.current?.resume();
+        else speechRef.current?.resume();
+      }
     } else if (current.phase === "guiding") {
       dispatch({ type: "PAUSE" });
       const locked = enterGestureCooldown(gestureRef.current, performance.now());
@@ -657,6 +768,7 @@ export default function App() {
       framePumpRef.current?.stop();
       uiFrameMonitorRef.current.stop();
       speechRef.current?.pause();
+      cloudSpeechRef.current?.pause();
     }
   }, []);
 
@@ -677,9 +789,17 @@ export default function App() {
     };
     speechStatusRef.current = initialStatus;
     setSpeechStatus(initialStatus);
+    const cloudService = new CloudSpeechService((status) => {
+      cloudSpeechStatusRef.current = status;
+      if (mountedRef.current) setCloudSpeechStatus(status);
+    });
+    cloudSpeechRef.current = cloudService;
+    void cloudService.initialize();
     return () => {
       service.dispose();
+      cloudService.dispose();
       speechRef.current = undefined;
+      cloudSpeechRef.current = undefined;
     };
   }, []);
 
@@ -691,22 +811,25 @@ export default function App() {
       Boolean(stream);
     const video = videoRef.current;
     const client = workerRef.current;
-    if (!shouldRenderVideo || !video || !stream || !client || !faceReadyRef.current) return;
+    if (!shouldRenderVideo || !video || !stream) return;
     let cancelled = false;
     video.srcObject = stream;
     void video.play().then(() => {
-      if (cancelled || workerRef.current !== client) return;
+      if (cancelled || !client || !faceReadyRef.current || workerRef.current !== client) return;
       framePumpRef.current?.stop();
       const pump = new FramePump(
         video,
         client,
         stateRef.current.qualityLevel,
-        () => enterFallbackRef.current("浏览器无法稳定读取摄像头画面，已切换到无相机教程。")
+        () => enterMirrorFallbackRef.current("浏览器无法稳定读取分析帧；已保留镜面并切换为按钮教程。")
       );
       framePumpRef.current = pump;
       if (stateRef.current.phase !== "paused" && stateRef.current.phase !== "exiting") pump.start();
     }).catch(() => {
-      if (!cancelled) enterFallbackRef.current("摄像头画面无法播放，已切换到无相机教程。");
+      if (!cancelled) {
+        cleanupRef.current();
+        dispatch({ type: "RESET", notice: "摄像头已经授权，但 Safari 无法播放画面。请关闭其他相机页面、确认网站摄像头权限后重试。" });
+      }
     });
     return () => {
       cancelled = true;
@@ -838,36 +961,66 @@ export default function App() {
   }, [preflight.allGood, state.phase]);
 
   useEffect(() => {
-    const service = speechRef.current;
-    if (!service) return;
+    const localService = speechRef.current;
+    const cloudService = cloudSpeechRef.current;
+    if (!localService || !cloudService) return;
     if (!state.ttsEnabled) {
-      service.cancel();
+      localService.cancel();
+      cloudService.cancel();
       lastSpokenKeyRef.current = "";
       return;
     }
     if (state.phase === "paused" || state.phase === "exiting") {
-      service.pause();
+      localService.pause();
+      cloudService.pause();
       return;
     }
     let key = "";
-    let text = "";
+    let step: StepSpec | undefined;
     if (state.phase === "guiding" || state.phase === "fallbackTutorial") {
-      key = `step:${currentStep.id}:${state.speechRate}`;
-      text = currentStep.ttsText;
+      step = currentStep;
     } else if (state.phase === "review") {
-      const reviewStep = activeRoutine.steps[activeRoutine.steps.length - 1];
-      key = `review:${state.speechRate}`;
-      text = reviewStep.ttsText;
+      step = activeRoutine.steps[activeRoutine.steps.length - 1];
     }
-    if (key && key !== lastSpokenKeyRef.current) {
-      if (service.speak(text, state.speechRate)) lastSpokenKeyRef.current = key;
+    if (!step) return;
+    key = `${state.speechProvider}:${state.speechPersona}:${activeRoutine.id}:${activeRoutine.version}:${step.id}:${state.speechRate}:${step.ttsText}`;
+    if (key === lastSpokenKeyRef.current) return;
+
+    localService.cancel();
+    cloudService.cancel();
+    if (state.speechProvider === "minimax") {
+      if (!cloudSpeechStatus.configLoaded) return;
+      const request = cloudSpeechRequest(activeRoutine, step, state.speechPersona);
+      if (cloudService.canSpeak(request)) {
+        lastSpokenKeyRef.current = key;
+        void cloudService.speak(request, state.speechRate).then((played) => {
+          if (!played && mountedRef.current && lastSpokenKeyRef.current === key && stateRef.current.ttsEnabled) {
+            const localPlayed = localService.speak(step.ttsText, state.speechRate);
+            dispatch({
+              type: "SET_NOTICE",
+              notice: localPlayed
+                ? "AI 语音暂时不可用，本步已改用设备语音。"
+                : "AI 语音暂时不可用；请阅读持续字幕，仍可继续教程。"
+            });
+          }
+        });
+        return;
+      }
+    }
+    if (localService.speak(step.ttsText, state.speechRate)) {
+      lastSpokenKeyRef.current = key;
     }
   }, [
     currentStep.id,
     currentStep.ttsText,
     activeRoutine,
     speechStatus.localChineseVoice,
+    cloudSpeechStatus.configLoaded,
+    cloudSpeechStatus.dynamicAvailable,
+    cloudSpeechStatus.fixedAssetCount,
     state.phase,
+    state.speechPersona,
+    state.speechProvider,
     state.speechRate,
     state.ttsEnabled
   ]);
@@ -942,7 +1095,7 @@ export default function App() {
         }
       } else if (event.key.toLowerCase() === "r") {
         event.preventDefault();
-        if (stateRef.current.ttsEnabled) speechRef.current?.replay();
+        if (stateRef.current.ttsEnabled) replaySpeech();
       } else if (event.key.toLowerCase() === "p" && (phase === "guiding" || phase === "paused")) {
         event.preventDefault();
         togglePause();
@@ -950,7 +1103,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [advanceStep, cancelExit, completeRoutine, previousStep, requestExit, reviewComfort, togglePause]);
+  }, [advanceStep, cancelExit, completeRoutine, previousStep, replaySpeech, requestExit, reviewComfort, togglePause]);
 
   useEffect(() => {
     const handleVisibility = () => {
@@ -961,6 +1114,7 @@ export default function App() {
         framePumpRef.current?.stop();
         uiFrameMonitorRef.current.stop();
         speechRef.current?.cancel();
+        cloudSpeechRef.current?.cancel();
         lastSpokenKeyRef.current = "";
         const locked = enterGestureCooldown(gestureRef.current, performance.now());
         gestureRef.current = locked;
@@ -1022,6 +1176,18 @@ export default function App() {
 
   const setTts = (enabled: boolean) => dispatch({ type: "SET_TTS", enabled });
   const setRate = (rate: 0.75 | 1 | 1.25) => dispatch({ type: "SET_RATE", rate });
+  const setSpeechProvider = (provider: typeof state.speechProvider) => {
+    speechRef.current?.cancel();
+    cloudSpeechRef.current?.cancel();
+    lastSpokenKeyRef.current = "";
+    if (provider === "minimax") void cloudSpeechRef.current?.unlock();
+    dispatch({ type: "SET_SPEECH_PROVIDER", provider });
+  };
+  const setSpeechPersona = (persona: typeof state.speechPersona) => {
+    cloudSpeechRef.current?.cancel();
+    lastSpokenKeyRef.current = "";
+    dispatch({ type: "SET_SPEECH_PERSONA", persona });
+  };
   const setGestureEnabled = (enabled: boolean) => {
     const nextGesture = enabled
       ? enterGestureCooldown(gestureRef.current, performance.now())
@@ -1031,6 +1197,31 @@ export default function App() {
     dispatch({ type: "SET_GESTURE", enabled });
   };
   const setFontScale = (scale: typeof state.fontScale) => dispatch({ type: "SET_FONT_SCALE", scale });
+  const availableAiPersonas = (["gentle", "cheerful", "concise"] as const).filter((persona) =>
+    activeRoutine.steps.every((step) =>
+      cloudSpeechRef.current?.canSpeak(cloudSpeechRequest(activeRoutine, step, persona)) === true
+    )
+  );
+  const availableAiPersonasKey = availableAiPersonas.join(",");
+  const aiProviderAvailable = availableAiPersonas.length > 0;
+  const aiSpeechAvailable = availableAiPersonas.includes(state.speechPersona);
+  useEffect(() => {
+    if (state.speechProvider !== "minimax" || !cloudSpeechStatus.configLoaded || aiSpeechAvailable) return;
+    lastSpokenKeyRef.current = "";
+    const availablePersona = availableAiPersonas[0];
+    if (availablePersona) {
+      dispatch({ type: "SET_SPEECH_PERSONA", persona: availablePersona });
+      dispatch({ type: "SET_NOTICE", notice: "原 AI 音色未生成，已切换到当前教程可用的陪伴风格。" });
+    } else {
+      dispatch({ type: "SET_SPEECH_PROVIDER", provider: "local" });
+      dispatch({ type: "SET_NOTICE", notice: "当前教程的 AI 语音不可用，已安全切回设备语音。" });
+    }
+  }, [aiSpeechAvailable, availableAiPersonasKey, cloudSpeechStatus.configLoaded, state.speechProvider]);
+  const speechPlaybackAvailable = speechStatus.localChineseVoice || (state.speechProvider === "minimax" && aiSpeechAvailable);
+  const startRoutine = async () => {
+    if (state.ttsEnabled && state.speechProvider === "minimax") await cloudSpeechRef.current?.unlock();
+    dispatch({ type: "START_ROUTINE" });
+  };
 
   const introPanel = (
     <RoutineIntroPanel
@@ -1039,10 +1230,15 @@ export default function App() {
       state={state}
       notice={state.notice}
       speechStatus={speechStatus}
-      onStart={() => dispatch({ type: "START_ROUTINE" })}
+      cloudSpeechStatus={cloudSpeechStatus}
+      aiProviderAvailable={aiProviderAvailable}
+      availableAiPersonas={availableAiPersonas}
+      onStart={() => void startRoutine()}
       onExit={requestExit}
       onTts={setTts}
       onRate={setRate}
+      onSpeechProvider={setSpeechProvider}
+      onSpeechPersona={setSpeechPersona}
       onVoice={(voiceURI) => speechRef.current?.selectVoice(voiceURI)}
       onGesture={setGestureEnabled}
       onFontScale={setFontScale}
@@ -1060,13 +1256,13 @@ export default function App() {
       mode={state.mode}
       notice={state.notice}
       ttsEnabled={state.ttsEnabled}
-      localVoice={speechStatus.localChineseVoice}
+      speechAvailable={speechPlaybackAvailable}
       gestureEnabled={state.gestureEnabled}
       gestureAvailable={state.qualityLevel === "preferred"}
       onPrevious={previousStep}
       onNext={() => advanceStep()}
       onPause={togglePause}
-      onReplay={() => speechRef.current?.replay()}
+      onReplay={replaySpeech}
       onStopSpeech={stopSpeech}
       onGesture={setGestureEnabled}
       onExit={requestExit}
@@ -1087,7 +1283,7 @@ export default function App() {
         onUseRoutine={setActiveRoutine}
       />
     );
-  } else if (state.phase === "cameraStarting") {
+  } else if (state.phase === "cameraStarting" && !stream) {
     content = <CameraStartingScreen onCancel={cancelCameraStart} onFallback={() => enterFallback("已改用无相机教程。相机请求已取消。")}/>;
   } else if (state.phase === "completed") {
     content = <CompletedScreen onRestart={() => dispatch({ type: "RESET" })} />;
@@ -1105,7 +1301,14 @@ export default function App() {
     );
   } else if (state.mode === "camera" && isLiveCameraPhase(displayPhase)) {
     let panel = guidePanel;
-    if (displayPhase === "precheck") {
+    if (displayPhase === "cameraStarting") {
+      panel = (
+        <CameraStartingPanel
+          onCancel={cancelCameraStart}
+          onFallback={() => enterFallback("已关闭摄像头并改用无相机教程。")}
+        />
+      );
+    } else if (displayPhase === "precheck") {
       panel = (
         <PreflightPanel
           result={preflight}
@@ -1124,9 +1327,9 @@ export default function App() {
           routine={activeRoutine}
           comfort={reviewComfort}
           ttsEnabled={state.ttsEnabled}
-          localVoice={speechStatus.localChineseVoice}
+          speechAvailable={speechPlaybackAvailable}
           onComfortChange={setReviewComfort}
-          onReplay={() => speechRef.current?.replay()}
+          onReplay={replaySpeech}
           onStopSpeech={stopSpeech}
           onBack={previousStep}
           onComplete={completeRoutine}
@@ -1175,9 +1378,9 @@ export default function App() {
           routine={activeRoutine}
           comfort={reviewComfort}
           ttsEnabled={state.ttsEnabled}
-          localVoice={speechStatus.localChineseVoice}
+          speechAvailable={speechPlaybackAvailable}
           onComfortChange={setReviewComfort}
-          onReplay={() => speechRef.current?.replay()}
+          onReplay={replaySpeech}
           onStopSpeech={stopSpeech}
           onBack={previousStep}
           onComplete={completeRoutine}

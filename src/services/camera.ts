@@ -19,12 +19,18 @@ export type CameraCapability =
       available: true;
       code: "AVAILABLE";
       message: string;
+      visionAvailable: boolean;
+      missingVisionFeatures: string[];
     }
   | {
       available: false;
       code: "SECURE_CONTEXT_REQUIRED" | "CAMERA_UNSUPPORTED";
       message: string;
+      visionAvailable: false;
+      missingVisionFeatures: string[];
     };
+
+const CAMERA_REQUEST_TIMEOUT_MS = 30_000;
 
 const constraints: MediaStreamConstraints = {
   audio: false,
@@ -46,7 +52,9 @@ export function detectCameraCapability(): CameraCapability {
     return {
       available: false,
       code: "SECURE_CONTEXT_REQUIRED",
-      message: "当前地址只能阅读无相机教程。手机实时镜面需要 HTTPS；Android 也可通过 USB 端口转发后访问手机自己的 localhost。"
+      message: "当前地址只能阅读无相机教程。手机实时镜面需要 HTTPS；Android 也可通过 USB 端口转发后访问手机自己的 localhost。",
+      visionAvailable: false,
+      missingVisionFeatures: []
     };
   }
   if (
@@ -57,25 +65,26 @@ export function detectCameraCapability(): CameraCapability {
     return {
       available: false,
       code: "CAMERA_UNSUPPORTED",
-      message: "当前浏览器没有提供网页摄像头能力。请改用最新版系统 Chrome 或 Safari，或继续使用无相机教程。"
+      message: "当前浏览器没有提供网页摄像头能力。请改用最新版系统 Chrome 或 Safari，或继续使用无相机教程。",
+      visionAvailable: false,
+      missingVisionFeatures: ["getUserMedia"]
     };
   }
-  if (
-    typeof Worker === "undefined" ||
-    typeof WebAssembly === "undefined" ||
-    typeof createImageBitmap !== "function" ||
-    typeof OffscreenCanvas === "undefined"
-  ) {
-    return {
-      available: false,
-      code: "CAMERA_UNSUPPORTED",
-      message: "当前浏览器缺少本地视觉分析所需能力。请升级系统 Chrome 或 Safari，或继续使用无相机教程。"
-    };
-  }
+  const missingVisionFeatures = [
+    typeof Worker === "undefined" ? "Worker" : undefined,
+    typeof WebAssembly === "undefined" ? "WebAssembly" : undefined,
+    typeof createImageBitmap !== "function" ? "createImageBitmap" : undefined,
+    typeof OffscreenCanvas === "undefined" ? "OffscreenCanvas" : undefined
+  ].filter((feature): feature is string => Boolean(feature));
+  const visionAvailable = missingVisionFeatures.length === 0;
   return {
     available: true,
     code: "AVAILABLE",
-    message: "当前连接可以申请前置摄像头；只有点击下方按钮后才会出现系统授权窗口。"
+    message: visionAvailable
+      ? "当前连接可以申请前置摄像头；只有点击下方按钮后才会出现系统授权窗口。"
+      : "当前连接可以开启前置镜面；本浏览器缺少部分本地分析能力，将自动使用镜面加按钮教程。",
+    visionAvailable,
+    missingVisionFeatures
   };
 }
 
@@ -130,6 +139,12 @@ export function mapCameraError(error: unknown): CameraFailure {
         title: "摄像头参数不兼容",
         message: "系统已尝试使用更通用的相机设置。您仍可重试或进入无相机教程。"
       };
+    case "TimeoutError":
+      return {
+        code: "CAMERA_UNKNOWN",
+        title: "摄像头授权等待超时",
+        message: "Safari 没有在 30 秒内返回结果。请检查地址栏中的网站摄像头权限，关闭其他相机应用后再试。"
+      };
     default:
       return {
         code: "CAMERA_UNKNOWN",
@@ -155,12 +170,16 @@ export class CameraService {
     this.onInterrupted = onInterrupted;
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      stream = await this.requestWithTimeout(constraints);
     } catch (error) {
+      if (error instanceof DOMException && error.name === "TimeoutError") {
+        if (generation === this.requestGeneration) this.requestGeneration += 1;
+        throw error;
+      }
       this.throwIfRequestCancelled(generation);
       if (error instanceof DOMException && error.name === "OverconstrainedError") {
         try {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+          stream = await this.requestWithTimeout({ audio: false, video: true });
         } catch (fallbackError) {
           this.throwIfRequestCancelled(generation);
           throw fallbackError;
@@ -224,5 +243,27 @@ export class CameraService {
 
   private throwCancelledError(): never {
     throw new DOMException("Camera request was cancelled", "AbortError");
+  }
+
+  private async requestWithTimeout(requestedConstraints: MediaStreamConstraints): Promise<MediaStream> {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let abandonedAfterTimeout = false;
+    const request = navigator.mediaDevices.getUserMedia(requestedConstraints);
+    // Safari can settle a permission request after our timeout. Stop that
+    // late stream instead of leaking a camera track after the UI has reset.
+    void request.then((lateStream) => {
+      if (abandonedAfterTimeout) this.stopStream(lateStream);
+    }, () => undefined);
+    const timeout = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => reject(new DOMException("Camera permission timed out", "TimeoutError")), CAMERA_REQUEST_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([request, timeout]);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "TimeoutError") abandonedAfterTimeout = true;
+      throw error;
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
   }
 }

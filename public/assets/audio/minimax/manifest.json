@@ -1,0 +1,75 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-08-11T09:16:02.788Z",
+  "model": "speech-2.8-turbo",
+  "routineId": "silver-natural-glow",
+  "routineVersion": "0.1.0-prototype",
+  "assets": [
+    {
+      "persona": "gentle",
+      "stepId": "base",
+      "textHash": "3ee7b22c542cba284cf107f5c7dcc0f9b5ac9ed8caef0b6c2be196a18e332809",
+      "requestHash": "3a047aef842807b0",
+      "path": "/assets/audio/minimax/gentle/base-3a047aef842807b0.mp3",
+      "bytes": 215412,
+      "sha256": "4b4a6e90303018fc944b2c09a87c93f40cfb8989f343509507c09c7b3b33dbe8",
+      "model": "speech-2.8-turbo",
+      "voiceId": "Chinese (Mandarin)_Gentle_Senior"
+    },
+    {
+      "persona": "gentle",
+      "stepId": "blush",
+      "textHash": "43dd1af992d6bae2c1df443e2173b007ef0c966a78ab07692d506a6347cc4961",
+      "requestHash": "7f0a7f933d36ce30",
+      "path": "/assets/audio/minimax/gentle/blush-7f0a7f933d36ce30.mp3",
+      "bytes": 220020,
+      "sha256": "5020e9a1026bbed4444574a92e5ca06f08adf7ab5a3f4758b133807852d7ffed",
+      "model": "speech-2.8-turbo",
+      "voiceId": "Chinese (Mandarin)_Gentle_Senior"
+    },
+    {
+      "persona": "gentle",
+      "stepId": "brow",
+      "textHash": "790a6099678eec4d05c9ccb545c0ec7b3f6d6ba9e164b2eb27a39876fd04b9a0",
+      "requestHash": "d048c590de57fcc4",
+      "path": "/assets/audio/minimax/gentle/brow-d048c590de57fcc4.mp3",
+      "bytes": 178548,
+      "sha256": "40cfd26a9f058eab04598928d189cacebdc8021ca497a24dc3d814d227857389",
+      "model": "speech-2.8-turbo",
+      "voiceId": "Chinese (Mandarin)_Gentle_Senior"
+    },
+    {
+      "persona": "gentle",
+      "stepId": "lip",
+      "textHash": "75313628c1a8b91224c6750531b3f25f8299905f1576b234a591533ac75b7b63",
+      "requestHash": "54148498be59f128",
+      "path": "/assets/audio/minimax/gentle/lip-54148498be59f128.mp3",
+      "bytes": 189492,
+      "sha256": "331de269b8a1fa61d6e811756cd6379c63cc1202871f0df83c53274e9db8a245",
+      "model": "speech-2.8-turbo",
+      "voiceId": "Chinese (Mandarin)_Gentle_Senior"
+    },
+    {
+      "persona": "gentle",
+      "stepId": "prepare",
+      "textHash": "9f4ce15c228e4287a8673f0fafafd0deb447844811aa5b3f8d024d21cf8c0a87",
+      "requestHash": "06f6848f41e82ef9",
+      "path": "/assets/audio/minimax/gentle/prepare-06f6848f41e82ef9.mp3",
+      "bytes": 226356,
+      "sha256": "6446b3cada3158b33852d87b82f81a71ddfb3ea1c8f3fe8ff818b82d9200e143",
+      "model": "speech-2.8-turbo",
+      "voiceId": "Chinese (Mandarin)_Gentle_Senior"
+    },
+    {
+      "persona": "gentle",
+      "stepId": "review",
+      "textHash": "59e88d3dcde95e519b4dddcdead481580c30aa5463ffec8300ca2c97921c39b3",
+      "requestHash": "b83836627eee2907",
+      "path": "/assets/audio/minimax/gentle/review-b83836627eee2907.mp3",
+      "bytes": 245940,
+      "sha256": "65c5b65419d222164431cd5ce938b6ec2ba9202b2d5793ea6d8b24981e503f8e",
+      "model": "speech-2.8-turbo",
+      "voiceId": "Chinese (Mandarin)_Gentle_Senior"
+    }
+  ]
+}

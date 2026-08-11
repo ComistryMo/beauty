@@ -23,6 +23,8 @@ describe("session state machine", () => {
       visionStatus: "idle",
       gestureEnabled: true,
       ttsEnabled: false,
+      speechProvider: "local",
+      speechPersona: "gentle",
       speechRate: 0.75,
       fontScale: "standard",
       qualityLevel: "preferred",
@@ -79,6 +81,42 @@ describe("session state machine", () => {
     });
   });
 
+  it("keeps an active mirror when local vision degrades", () => {
+    const state = reduce([
+      { type: "START_CAMERA", sessionId: "mirror-session" },
+      { type: "CAMERA_GRANTED" },
+      { type: "USE_MIRROR_FALLBACK", reason: "本地分析不可用" }
+    ]);
+
+    expect(state).toMatchObject({
+      phase: "routineIntro",
+      mode: "camera",
+      cameraStatus: "active",
+      visionStatus: "degraded",
+      qualityLevel: "static",
+      gestureEnabled: false,
+      notice: "本地分析不可用"
+    });
+
+    const guiding = reduce([
+      { type: "START_CAMERA", sessionId: "mirror-guiding" },
+      { type: "CAMERA_GRANTED" },
+      { type: "VISION_FACE_READY" },
+      { type: "ENTER_PRECHECK" },
+      { type: "PRECHECK_CONTINUE" },
+      { type: "START_ROUTINE" },
+      { type: "NEXT_STEP", lastGuidedIndex: 4 },
+      { type: "USE_MIRROR_FALLBACK", reason: "性能降级" }
+    ]);
+    expect(guiding).toMatchObject({
+      phase: "guiding",
+      currentStepIndex: 1,
+      mode: "camera",
+      qualityLevel: "static",
+      notice: "性能降级"
+    });
+  });
+
   it("pauses and resumes only an active guidance step", () => {
     const consent = createInitialSession();
     expect(sessionReducer(consent, { type: "PAUSE" })).toBe(consent);
@@ -132,6 +170,8 @@ describe("session state machine", () => {
   it("preserves explicit accessibility preferences across reset", () => {
     const configured = reduce([
       { type: "SET_TTS", enabled: true },
+      { type: "SET_SPEECH_PROVIDER", provider: "minimax" },
+      { type: "SET_SPEECH_PERSONA", persona: "cheerful" },
       { type: "SET_RATE", rate: 0.75 },
       { type: "SET_GESTURE", enabled: true },
       { type: "SET_GESTURE", enabled: false },
@@ -144,6 +184,8 @@ describe("session state machine", () => {
       phase: "consent",
       cameraStatus: "off",
       ttsEnabled: true,
+      speechProvider: "minimax",
+      speechPersona: "cheerful",
       speechRate: 0.75,
       gestureEnabled: false,
       fontScale: "x-large",

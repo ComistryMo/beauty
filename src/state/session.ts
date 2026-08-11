@@ -1,4 +1,4 @@
-import type { PostPrecheckPhase, QualityLevel, SessionPhase, SessionState } from "../domain/types";
+import type { PostPrecheckPhase, QualityLevel, SessionPhase, SessionState, SpeechPersona, SpeechProvider } from "../domain/types";
 
 export function createSessionId(): string {
   const cryptoApi = globalThis.crypto;
@@ -19,6 +19,7 @@ export type SessionAction =
   | { type: "ENTER_PRECHECK"; returnPhase?: PostPrecheckPhase }
   | { type: "REENTER_PRECHECK"; returnPhase: PostPrecheckPhase; notice?: string }
   | { type: "USE_FALLBACK"; reason?: string }
+  | { type: "USE_MIRROR_FALLBACK"; reason: string }
   | { type: "PRECHECK_CONTINUE" }
   | { type: "START_ROUTINE" }
   | { type: "NEXT_STEP"; lastGuidedIndex: number }
@@ -31,6 +32,8 @@ export type SessionAction =
   | { type: "CANCEL_EXIT" }
   | { type: "RESET"; notice?: string }
   | { type: "SET_TTS"; enabled: boolean }
+  | { type: "SET_SPEECH_PROVIDER"; provider: SpeechProvider }
+  | { type: "SET_SPEECH_PERSONA"; persona: SpeechPersona }
   | { type: "SET_RATE"; rate: 0.75 | 1 | 1.25 }
   | { type: "SET_GESTURE"; enabled: boolean }
   | { type: "SET_FONT_SCALE"; scale: SessionState["fontScale"] }
@@ -49,6 +52,8 @@ export function createInitialSession(notice?: string): SessionState {
     visionStatus: "idle",
     gestureEnabled: true,
     ttsEnabled: false,
+    speechProvider: "local",
+    speechPersona: "gentle",
     speechRate: 0.75,
     fontScale: "standard",
     qualityLevel: "preferred",
@@ -109,6 +114,21 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         notice: action.reason,
         error: undefined
       };
+    case "USE_MIRROR_FALLBACK":
+      return {
+        ...state,
+        phase: (["routineIntro", "guiding", "paused", "review"] as SessionPhase[]).includes(state.phase)
+          ? state.phase
+          : "routineIntro",
+        mode: "camera",
+        cameraStatus: "active",
+        visionStatus: "degraded",
+        gestureEnabled: false,
+        qualityLevel: "static",
+        afterPrecheckPhase: undefined,
+        notice: action.reason,
+        error: undefined
+      };
     case "PRECHECK_CONTINUE":
       return {
         ...state,
@@ -144,6 +164,8 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return {
         ...next,
         ttsEnabled: state.ttsEnabled,
+        speechProvider: state.speechProvider,
+        speechPersona: state.speechPersona,
         speechRate: state.speechRate,
         gestureEnabled: state.gestureEnabled,
         fontScale: state.fontScale
@@ -151,6 +173,10 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     }
     case "SET_TTS":
       return { ...state, ttsEnabled: action.enabled };
+    case "SET_SPEECH_PROVIDER":
+      return { ...state, speechProvider: action.provider };
+    case "SET_SPEECH_PERSONA":
+      return { ...state, speechPersona: action.persona };
     case "SET_RATE":
       return { ...state, speechRate: action.rate };
     case "SET_GESTURE":

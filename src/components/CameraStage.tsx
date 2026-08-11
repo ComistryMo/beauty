@@ -193,7 +193,7 @@ const CameraStage = forwardRef<HTMLVideoElement, CameraStageProps>(function Came
         style={stageStyle}
         data-source-orientation={snapshot.sourceHeight > snapshot.sourceWidth ? "portrait" : "landscape"}
       >
-        <video ref={videoRef} className="camera-video" playsInline muted aria-label={cameraLabel} />
+        <video ref={videoRef} className="camera-video" autoPlay playsInline muted aria-label={cameraLabel} />
         <canvas ref={canvasRef} className="camera-overlay" aria-hidden="true" />
         <div
           className="camera-status"

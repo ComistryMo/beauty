@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInspirationApiHandler } from "./inspiration-api.mjs";
+import { createSpeechApiHandler } from "./speech-api.mjs";
 import { disposeOcr } from "./inspiration-core.mjs";
 
 const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -21,6 +22,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Inval
 if (!dev && !existsSync(join(distRoot, "index.html"))) throw new Error("dist/index.html is missing. Run npm run build:share first.");
 
 const api = createInspirationApiHandler();
+const speechApi = createSpeechApiHandler({ staticRoot: dev ? join(projectRoot, "public") : distRoot });
 const mime = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
@@ -30,6 +32,8 @@ const mime = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
   ".wasm": "application/wasm",
   ".task": "application/octet-stream"
 };
@@ -64,6 +68,7 @@ const vite = dev
 
 const server = createServer((request, response) => {
   void (async () => {
+    if (await speechApi(request, response)) return;
     if (await api(request, response)) return;
     if (vite) {
       vite.middlewares(request, response, (error) => {
