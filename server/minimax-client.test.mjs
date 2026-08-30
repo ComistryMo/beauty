@@ -114,4 +114,48 @@ describe("MiniMax constrained tutorial planner", () => {
     expect(result).toEqual({ used: false, reason: "MINIMAX_API_KEY 未配置。" });
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("propagates cancellation to the paid provider request", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    }));
+    const pending = createMinimaxTutorialPlan(fixture("cancel-provider"), {
+      apiKey: "cancel-provider-key",
+      fetchImpl: fetchMock,
+      signal: controller.signal
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    controller.abort(new Error("user cancelled"));
+    await expect(pending).rejects.toThrow("user cancelled");
+  });
+
+  it("keeps a shared provider request alive while another consumer is waiting", async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async () => {
+      await gate;
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "function_call", name: "compile_makeup_tutorial", arguments: JSON.stringify(validArguments()) }]
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const firstController = new AbortController();
+    const input = fixture("one-consumer-cancels");
+    const first = createMinimaxTutorialPlan(input, {
+      apiKey: "shared-cancel-key",
+      fetchImpl: fetchMock,
+      signal: firstController.signal
+    });
+    const second = createMinimaxTutorialPlan(input, {
+      apiKey: "shared-cancel-key",
+      fetchImpl: fetchMock
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    firstController.abort(new Error("first consumer left"));
+    await expect(first).rejects.toThrow("first consumer left");
+    release();
+    await expect(second).resolves.toMatchObject({ used: true, sharedRequest: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

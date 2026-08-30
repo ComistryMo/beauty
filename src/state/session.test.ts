@@ -22,7 +22,7 @@ describe("session state machine", () => {
       cameraStatus: "off",
       visionStatus: "idle",
       gestureEnabled: true,
-      ttsEnabled: false,
+      ttsEnabled: true,
       speechProvider: "local",
       speechPersona: "gentle",
       speechRate: 0.75,
@@ -117,6 +117,102 @@ describe("session state machine", () => {
     });
   });
 
+  it("returns to the call shell after camera resources are stopped", () => {
+    const camera = reduce([
+      { type: "START_CAMERA", sessionId: "call-camera" },
+      { type: "CAMERA_GRANTED" },
+      { type: "VISION_FACE_READY" },
+      { type: "ENTER_PRECHECK" },
+      { type: "PRECHECK_CONTINUE" },
+      { type: "START_ROUTINE" }
+    ]);
+    const atStepTwo = { ...camera, currentStepIndex: 2 };
+    const returned = sessionReducer(atStepTwo, { type: "RETURN_TO_CALL", currentStepIndex: 2 });
+    expect(returned).toMatchObject({
+      phase: "consent",
+      mode: "fallback",
+      currentStepIndex: 2,
+      cameraStatus: "ended",
+      visionStatus: "idle",
+      qualityLevel: "preferred"
+    });
+    expect(sessionReducer(camera, { type: "RETURN_TO_CALL" }).currentStepIndex).toBe(camera.currentStepIndex);
+  });
+
+  it("carries a conversational step into camera mode and static fallback", () => {
+    const consent = createInitialSession();
+    const camera = sessionReducer(consent, {
+      type: "START_CAMERA",
+      sessionId: "call-step-two",
+      initialStepIndex: 2
+    });
+    expect(camera.currentStepIndex).toBe(2);
+    const fallback = sessionReducer(consent, {
+      type: "USE_FALLBACK",
+      currentStepIndex: 3,
+      reason: "保留当前步骤"
+    });
+    expect(fallback.currentStepIndex).toBe(3);
+    const started = sessionReducer(fallback, { type: "START_ROUTINE" });
+    expect(started).toMatchObject({ phase: "guiding", currentStepIndex: 3 });
+  });
+
+  it("clamps malformed step indexes to the six-step routine contract", () => {
+    expect(sessionReducer(createInitialSession(), {
+      type: "START_CAMERA",
+      sessionId: "too-large",
+      initialStepIndex: 99
+    }).currentStepIndex).toBe(5);
+    expect(sessionReducer(createInitialSession(), {
+      type: "USE_FALLBACK",
+      currentStepIndex: -4
+    }).currentStepIndex).toBe(0);
+
+    const malformed = { ...createInitialSession(), phase: "guiding" as const, currentStepIndex: 999 };
+    expect(sessionReducer(malformed, { type: "NEXT_STEP", lastGuidedIndex: Number.NaN })).toMatchObject({
+      phase: "review",
+      currentStepIndex: 5
+    });
+    expect(sessionReducer({ ...malformed, phase: "review" }, { type: "PREVIOUS_STEP" }).currentStepIndex).toBe(4);
+    expect(sessionReducer(createInitialSession(), {
+      type: "RETURN_TO_CALL",
+      currentStepIndex: Number.POSITIVE_INFINITY
+    }).currentStepIndex).toBe(0);
+  });
+
+  it("resumes an in-progress call after camera precheck or vision fallback", () => {
+    const starting = sessionReducer(createInitialSession(), {
+      type: "START_CAMERA",
+      sessionId: "call-camera-resume",
+      initialStepIndex: 2,
+      returnPhase: "guiding"
+    });
+    expect(starting).toMatchObject({
+      phase: "cameraStarting",
+      currentStepIndex: 2,
+      afterPrecheckPhase: "guiding"
+    });
+
+    const precheck = sessionReducer(starting, {
+      type: "ENTER_PRECHECK",
+      returnPhase: starting.afterPrecheckPhase
+    });
+    expect(sessionReducer(precheck, { type: "PRECHECK_CONTINUE" })).toMatchObject({
+      phase: "guiding",
+      currentStepIndex: 2
+    });
+
+    expect(sessionReducer(starting, {
+      type: "USE_MIRROR_FALLBACK",
+      reason: "分析资源不可用"
+    })).toMatchObject({
+      phase: "guiding",
+      currentStepIndex: 2,
+      mode: "camera",
+      qualityLevel: "static"
+    });
+  });
+
   it("pauses and resumes only an active guidance step", () => {
     const consent = createInitialSession();
     expect(sessionReducer(consent, { type: "PAUSE" })).toBe(consent);
@@ -125,6 +221,16 @@ describe("session state machine", () => {
     const paused = sessionReducer(guiding, { type: "PAUSE" });
     expect(paused.phase).toBe("paused");
     expect(sessionReducer(paused, { type: "RESUME" }).phase).toBe("guiding");
+  });
+
+  it("keeps an explicit next-step action usable while paused", () => {
+    const paused = sessionReducer(
+      sessionReducer(reduce([{ type: "START_ROUTINE" }]), { type: "NEXT_STEP", lastGuidedIndex: 4 }),
+      { type: "PAUSE" }
+    );
+    const moved = sessionReducer(paused, { type: "NEXT_STEP", lastGuidedIndex: 4 });
+    expect(moved).toMatchObject({ phase: "paused", currentStepIndex: 2 });
+    expect(sessionReducer(moved, { type: "RESUME" }).phase).toBe("guiding");
   });
 
   it("returns to the interrupted step only after a fresh precheck", () => {

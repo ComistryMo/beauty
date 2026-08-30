@@ -19,6 +19,7 @@ export type RoutinePhase =
 
 export type SemanticSide = "user_left" | "user_right" | "bilateral" | "center" | "none";
 export type InteractionPoint = "nearest_fingertip" | "thumb_index_midpoint" | "index_fingertip" | "user_confirmation_only";
+export type VisualCue = "brow_sweep" | "blush_blend" | "lip_center_out";
 
 /**
  * Closed capability vocabulary for every tutorial, including imported drafts.
@@ -40,6 +41,8 @@ export interface TargetZone {
   kind: "eyebrow" | "cheek" | "lips" | "face";
   anchorIds: number[];
   interactionPoint: InteractionPoint;
+  /** Small, non-scoring motion hint drawn inside the existing target zone. */
+  visualCue?: VisualCue;
 }
 
 export interface ValidationRule {
@@ -59,6 +62,8 @@ export interface StepSpec {
   instruction: string;
   caption: string;
   coachMessage: string;
+  /** At most three short, visible actions; also serves as the Canvas cue's text equivalent. */
+  actionCues?: string[];
   ttsText: string;
   capabilityIds: TutorialCapabilityId[];
   completionText: string;
@@ -89,7 +94,7 @@ export interface RoutineSpec {
   globalSafetyNotes: string[];
   source?: {
     kind: "inspiration_import";
-    platform: "xiaohongshu" | "rednote";
+    platform: "xiaohongshu";
     title: string;
     url: string;
     extractedAt: string;
@@ -175,11 +180,20 @@ export interface PerfMetrics {
 export type WorkerErrorCode =
   | "WASM_LOAD_FAILED"
   | "FACE_MODEL_INIT_FAILED"
+  | "FACE_MODEL_INIT_TIMEOUT"
   | "HAND_MODEL_INIT_FAILED"
   | "FRAME_INVALID"
   | "FACE_INFERENCE_FAILED"
   | "HAND_INFERENCE_FAILED"
   | "INTERNAL_STATE_ERROR";
+
+export interface VisionLoadProgress {
+  resource: "runtime" | "face" | "hand";
+  stage: "downloading" | "initializing" | "retrying";
+  loadedBytes?: number;
+  totalBytes?: number;
+  attempt: number;
+}
 
 export type MainToVisionWorker =
   | {
@@ -212,6 +226,8 @@ export type VisionWorkerToMain =
     }
   | { type: "VISION_RESULT"; sessionId: string; result: VisionFrameResult }
   | { type: "PERF_METRICS"; sessionId: string; metrics: PerfMetrics }
+  | { type: "LOAD_PROGRESS"; sessionId: string; progress: VisionLoadProgress }
+  | { type: "HAND_DISABLED"; sessionId: string }
   | {
       type: "ERROR";
       sessionId: string;
@@ -224,6 +240,7 @@ export interface RuntimePolylineZone {
   id: string;
   label: string;
   side: SemanticSide;
+  visualCue?: VisualCue;
   kind: "polyline";
   points: Point3D[];
   tolerance: number;
@@ -233,6 +250,7 @@ export interface RuntimeEllipseZone {
   id: string;
   label: string;
   side: SemanticSide;
+  visualCue?: VisualCue;
   kind: "ellipse";
   center: Point3D;
   radiusX: number;
@@ -243,6 +261,7 @@ export interface RuntimePolygonZone {
   id: string;
   label: string;
   side: SemanticSide;
+  visualCue?: VisualCue;
   kind: "polygon";
   points: Point3D[];
 }

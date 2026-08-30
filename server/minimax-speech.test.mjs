@@ -32,6 +32,17 @@ function input(suffix = "one") {
 beforeEach(() => resetSpeechStateForTests());
 
 describe("MiniMax speech boundary", () => {
+  it("rejects malformed dynamic request envelopes before checking the provider key", async () => {
+    const fetchMock = vi.fn();
+    await expect(synthesizeDynamicSpeech(null, { apiKey: "test-key", fetchImpl: fetchMock }))
+      .rejects.toMatchObject({ code: "INVALID_SPEECH_REQUEST", status: 422 });
+    await expect(synthesizeDynamicSpeech({ routineId: "inspiration-demo", routineVersion: "bad version", stepId: "base", text: "文字", persona: "gentle" }, { apiKey: "test-key", fetchImpl: fetchMock }))
+      .rejects.toMatchObject({ code: "INVALID_SPEECH_REQUEST", status: 422 });
+    await expect(synthesizeDynamicSpeech({ routineId: "inspiration-demo", routineVersion: "demo-1", stepId: "base", text: { malicious: true }, persona: "gentle" }, { apiKey: "test-key", fetchImpl: fetchMock }))
+      .rejects.toMatchObject({ code: "INVALID_SPEECH_REQUEST", status: 422 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("maps only controlled personas to a non-streaming low-cost speech request", () => {
     expect(buildMinimaxSpeechRequest("慢慢完成这一步。", "gentle", { model: "speech-2.8-turbo" })).toMatchObject({
       model: "speech-2.8-turbo",
@@ -56,6 +67,18 @@ describe("MiniMax speech boundary", () => {
       ...input(),
       routineId: "silver-natural-glow"
     }, { apiKey: "test-key", fetchImpl: fetchMock })).rejects.toMatchObject({ code: "FIXED_ASSET_REQUIRED", status: 409 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not start a provider call for an already-cancelled request", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchMock = vi.fn();
+    await expect(synthesizeDynamicSpeech(input("cancelled"), {
+      apiKey: "cancelled-key",
+      fetchImpl: fetchMock,
+      signal: controller.signal
+    })).rejects.toMatchObject({ code: "REQUEST_ABORTED", status: 499 });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -86,6 +109,35 @@ describe("MiniMax speech boundary", () => {
     release();
     const results = await Promise.all([first, second]);
     expect(results.map((result) => result.sharedRequest)).toEqual([false, true]);
+  });
+
+  it("keeps a shared provider request alive when one consumer aborts", async () => {
+    let release;
+    let providerSignal;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async (_url, init) => {
+      providerSignal = init.signal;
+      await gate;
+      return providerResponse();
+    });
+    const firstController = new AbortController();
+    const first = synthesizeDynamicSpeech(input("shared-abort"), {
+      apiKey: "shared-abort-key",
+      fetchImpl: fetchMock,
+      signal: firstController.signal
+    });
+    const second = synthesizeDynamicSpeech(input("shared-abort"), {
+      apiKey: "shared-abort-key",
+      fetchImpl: fetchMock
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    firstController.abort();
+
+    await expect(first).rejects.toMatchObject({ code: "REQUEST_ABORTED", status: 499 });
+    expect(providerSignal?.aborted).toBe(false);
+    release();
+    await expect(second).resolves.toMatchObject({ sharedRequest: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("enforces both character budget and provider response validation", async () => {

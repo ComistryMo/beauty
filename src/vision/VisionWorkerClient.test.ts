@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { VisionWorkerToMain } from "../domain/types";
-import { VisionWorkerClient } from "./VisionWorkerClient";
+import { HAND_INIT_IDLE_TIMEOUT_MS, VisionWorkerClient } from "./VisionWorkerClient";
 
 class FakeWorker {
   static latest?: FakeWorker;
@@ -35,6 +35,7 @@ function createClient() {
     onReady: vi.fn(),
     onResult: vi.fn(),
     onMetrics: vi.fn(),
+    onLoadProgress: vi.fn(),
     onError: vi.fn()
   };
   const client = new VisionWorkerClient(callbacks, assets);
@@ -72,6 +73,84 @@ afterEach(() => {
 });
 
 describe("VisionWorkerClient protocol", () => {
+  it("reports a distinct cold-start timeout after the mobile allowance", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks } = createClient();
+
+    vi.advanceTimersByTime(74_999);
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(callbacks.onError).toHaveBeenCalledWith(
+      "FACE_MODEL_INIT_TIMEOUT",
+      false,
+      "本地分析连续 75 秒没有进展"
+    );
+    client.dispose();
+  });
+
+  it("forwards asset download progress for the active session", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    worker.emit({
+      type: "LOAD_PROGRESS",
+      sessionId: "session-a",
+      progress: {
+        resource: "face",
+        stage: "downloading",
+        loadedBytes: 2_000,
+        totalBytes: 4_000,
+        attempt: 1
+      }
+    });
+    expect(callbacks.onLoadProgress).toHaveBeenCalledWith({
+      resource: "face",
+      stage: "downloading",
+      loadedBytes: 2_000,
+      totalBytes: 4_000,
+      attempt: 1
+    });
+    client.dispose();
+  });
+
+  it("ignores an error event from a Worker replaced by a newer session", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker: firstWorker } = createClient();
+    const staleError = firstWorker.onerror!;
+
+    client.init("session-b", "preferred", false);
+    staleError({ message: "stale worker failure" } as ErrorEvent);
+
+    expect(callbacks.onError).not.toHaveBeenCalledWith(
+      "INTERNAL_STATE_ERROR",
+      false,
+      "stale worker failure"
+    );
+    client.dispose();
+  });
+
+  it("keeps a slow initialization alive while download progress continues", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+
+    vi.advanceTimersByTime(60_000);
+    worker.emit({
+      type: "LOAD_PROGRESS",
+      sessionId: "session-a",
+      progress: { resource: "runtime", stage: "downloading", loadedBytes: 100, totalBytes: 1_000, attempt: 1 }
+    });
+    vi.advanceTimersByTime(60_000);
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(15_000);
+    expect(callbacks.onError).toHaveBeenCalledWith(
+      "FACE_MODEL_INIT_TIMEOUT",
+      false,
+      "本地分析连续 75 秒没有进展"
+    );
+    client.dispose();
+  });
+
   it("blocks frames until the first lazy Hand initialization is ready", () => {
     vi.stubGlobal("Worker", FakeWorker);
     const { client, worker } = createClient();
@@ -91,6 +170,9 @@ describe("VisionWorkerClient protocol", () => {
     client.enableHands(false);
     expect(client.busy).toBe(true);
 
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    expect(client.busy).toBe(false);
+
     worker.emit({
       type: "READY",
       sessionId: "session-a",
@@ -107,6 +189,64 @@ describe("VisionWorkerClient protocol", () => {
     expect(posted(worker, "PROCESS_FRAME")).toHaveLength(1);
 
     worker.emit(result(1, capturedAtMs));
+    client.dispose();
+  });
+
+  it("waits for the Worker disable acknowledgement before releasing Hand backpressure", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+
+    client.enableHands(true);
+    client.enableHands(false);
+    expect(client.busy).toBe(true);
+
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    expect(client.busy).toBe(false);
+    expect(callbacks.onReady).not.toHaveBeenCalledWith("hand", expect.anything());
+    client.dispose();
+  });
+
+  it("ignores a stale disable acknowledgement after Hands are re-enabled", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+
+    client.enableHands(true);
+    client.enableHands(false);
+    client.enableHands(true);
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    expect(client.busy).toBe(true);
+
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "hand",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+    expect(client.busy).toBe(false);
+    expect(callbacks.onReady).toHaveBeenCalledWith("hand", "CPU");
+    client.dispose();
+  });
+
+  it("re-enables an already initialized Hand model without waiting for another READY", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, worker } = createClient();
+
+    client.enableHands(true);
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "hand",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+    client.enableHands(false);
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    client.enableHands(true);
+
+    expect(client.busy).toBe(false);
+    const bitmap = { close: vi.fn() } as unknown as ImageBitmap;
+    expect(client.process(bitmap, performance.now())).toBe(true);
     client.dispose();
   });
 
@@ -160,7 +300,7 @@ describe("VisionWorkerClient protocol", () => {
     client.dispose();
   });
 
-  it("fails fast if lazy Hand initialization never answers", () => {
+  it("degrades only Hand if lazy initialization stops making progress", () => {
     vi.useFakeTimers();
     vi.stubGlobal("Worker", FakeWorker);
     const { client, callbacks, worker } = createClient();
@@ -174,14 +314,87 @@ describe("VisionWorkerClient protocol", () => {
 
     client.enableHands(true);
     expect(client.busy).toBe(true);
-    vi.advanceTimersByTime(15_000);
+    vi.advanceTimersByTime(HAND_INIT_IDLE_TIMEOUT_MS);
 
     expect(client.busy).toBe(false);
     expect(callbacks.onError).toHaveBeenCalledWith(
-      "INTERNAL_STATE_ERROR",
-      false,
-      "手部模型初始化超时，实时分析需要重新启动"
+      "HAND_MODEL_INIT_FAILED",
+      true,
+      "手部模型连续 45 秒没有下载或初始化进展，已关闭手部提示"
     );
+    expect(posted(worker, "ENABLE_HANDS")).toEqual([
+      expect.objectContaining({ enabled: true }),
+      expect.objectContaining({ enabled: false })
+    ]);
+
+    const bitmap = { close: vi.fn() } as unknown as ImageBitmap;
+    expect(client.process(bitmap, performance.now())).toBe(true);
+    client.dispose();
+  });
+
+  it("keeps slow Hand loading alive on progress without rearming the Face watchdog", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "face",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+
+    client.enableHands(true);
+    for (const loadedBytes of [100, 200, 300]) {
+      vi.advanceTimersByTime(HAND_INIT_IDLE_TIMEOUT_MS - 5_000);
+      worker.emit({
+        type: "LOAD_PROGRESS",
+        sessionId: "session-a",
+        progress: { resource: "hand", stage: "downloading", loadedBytes, totalBytes: 400, attempt: 1 }
+      });
+    }
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "hand",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+
+    // This exceeds both watchdog windows after Hand becomes ready. Neither a
+    // stale Face init timer nor the Hand idle timer may fire.
+    vi.advanceTimersByTime(90_000);
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    expect(callbacks.onReady).toHaveBeenCalledWith("hand", "CPU");
+    expect(client.busy).toBe(false);
+    client.dispose();
+  });
+
+  it("ignores a late Hand READY after the idle-timeout fallback", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "face",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+    callbacks.onReady.mockClear();
+
+    client.enableHands(true);
+    vi.advanceTimersByTime(HAND_INIT_IDLE_TIMEOUT_MS);
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "hand",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+
+    expect(callbacks.onReady).not.toHaveBeenCalled();
+    expect(client.busy).toBe(false);
     client.dispose();
   });
 

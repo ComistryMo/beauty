@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { createWorker } from "tesseract.js";
 import { createMinimaxTutorialPlan } from "./minimax-client.mjs";
 
@@ -28,6 +29,7 @@ const TOPICS = [
   { id: "base", label: "底妆与定妆", keywords: ["底妆", "气垫", "粉底", "遮瑕", "定妆", "散粉", "粉扑"] },
   { id: "brow", label: "眉妆", keywords: ["眉毛", "眉形", "眉笔", "眉粉", "画眉"] },
   { id: "eye", label: "眼妆", keywords: ["眼影", "眼线", "睫毛", "眼妆", "下眼睑"] },
+  { id: "complexion", label: "修容与高光", keywords: ["修容", "鼻影", "侧影", "高光", "提亮", "卧蚕"] },
   { id: "blush", label: "腮红", keywords: ["腮红", "笑肌", "颧骨", "面中"] },
   { id: "lip", label: "唇妆", keywords: ["唇妆", "口红", "唇釉", "嘴唇", "咬唇"] }
 ];
@@ -87,9 +89,18 @@ async function readLimited(response, maxBytes) {
   return Buffer.concat(chunks, total);
 }
 
-async function fetchPublicPage(startUrl) {
+function operationSignal(signal, timeoutMs) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+function throwIfAborted(signal) {
+  signal?.throwIfAborted();
+}
+
+async function fetchPublicPage(startUrl, externalSignal) {
   let current = validatePublicPageUrl(startUrl);
-  const signal = AbortSignal.timeout(12_000);
+  const signal = operationSignal(externalSignal, 12_000);
   for (let redirects = 0; redirects <= 5; redirects += 1) {
     const response = await fetch(current, {
       redirect: "manual",
@@ -231,9 +242,9 @@ function screenshotBuffers(items) {
   });
 }
 
-async function fetchImage(startUrl) {
+async function fetchImage(startUrl, externalSignal) {
   let current = new URL(startUrl);
-  const signal = AbortSignal.timeout(6_000);
+  const signal = operationSignal(externalSignal, 6_000);
   for (let redirects = 0; redirects <= 3; redirects += 1) {
     if (!/^https?:$/.test(current.protocol) || !isImageHost(current.hostname)) throw new Error("blocked image host");
     const response = await fetch(current, {
@@ -318,31 +329,75 @@ function evidenceForTopic(topic, text) {
   return cleanText(matches.join("；"), 180);
 }
 
-function inferTopics(text) {
+function inferTopics(sources) {
   return TOPICS.flatMap((topic) => {
-    const evidence = evidenceForTopic(topic, text);
-    if (!evidence) return [];
-    const keywordHits = topic.keywords.filter((keyword) => text.includes(keyword)).length;
-    return [{ id: topic.id, label: topic.label, evidence, confidence: Math.min(0.98, 0.58 + keywordHits * 0.08) }];
+    const matches = sources.flatMap((source) => {
+      const evidence = evidenceForTopic(topic, source.text);
+      return evidence ? [{ id: source.id, evidence, reliability: source.reliability }] : [];
+    });
+    if (!matches.length) return [];
+    const combined = matches.map((item) => item.evidence).join("；");
+    const keywordHits = topic.keywords.filter((keyword) => combined.includes(keyword)).length;
+    const reliability = Math.max(...matches.map((item) => item.reliability));
+    return [{
+      id: topic.id,
+      label: topic.label,
+      evidence: cleanText(combined, 180),
+      confidence: Math.min(0.98, reliability + keywordHits * 0.06),
+      evidenceIds: matches.map((item) => item.id)
+    }];
   });
 }
 
-export async function importInspiration({ url, userText, screenshots, useLlm = false }) {
-  const { html } = await fetchPublicPage(url);
-  const note = parseServerState(html);
-  const title = cleanText(note.title, 100) || "导入妆容";
-  const publicText = cleanText(note.desc);
+export async function importInspiration({ url, userText, screenshots, useLlm = false, signal }) {
+  const startedAt = Date.now();
   const providedText = cleanText(userText, 4_000);
   const ocrInputs = screenshotBuffers(screenshots);
+  const rawUrl = String(url ?? "").trim();
+  const originalUrl = rawUrl ? validatePublicPageUrl(rawUrl) : undefined;
+  if (!originalUrl && !providedText && !ocrInputs.length) {
+    throw new InspirationImportError("MISSING_EVIDENCE", "请提供小红书公开链接、帖子文字或至少一张清晰截图。", 422);
+  }
+  throwIfAborted(signal);
   const imageErrors = [];
+  let note;
+  let title = "灵感导入妆容";
+  let publicText = "";
+  let pageStatus = originalUrl ? "read" : "unavailable";
+  let pageMessage = originalUrl ? "已读取公开帖子正文。" : "未提供公开链接，已使用你提供的文字或截图。";
 
-  if (ocrInputs.length < MAX_SCREENSHOTS) {
+  if (originalUrl) {
+    try {
+      const { html } = await fetchPublicPage(originalUrl, signal);
+      note = parseServerState(html);
+      title = cleanText(note.title, 100) || "导入妆容";
+      publicText = cleanText(note.desc);
+    } catch (error) {
+      throwIfAborted(signal);
+      if (!providedText && !ocrInputs.length) throw error;
+      pageStatus = "unavailable";
+      pageMessage = error instanceof InspirationImportError
+        ? error.message
+        : "公开页面暂时无法读取。";
+      imageErrors.push(`${pageMessage} 已继续使用你提供的文字或截图。`);
+    }
+  }
+
+  let remoteImageCount = 0;
+  const preliminarySources = [
+    publicText && { id: "public-text", text: publicText, reliability: 0.72 },
+    providedText && { id: "user-text", text: providedText, reliability: 0.76 }
+  ].filter(Boolean);
+  const needsRemoteVisualEvidence = useLlm || inferTopics(preliminarySources).length < 3;
+  if (note && needsRemoteVisualEvidence && ocrInputs.length < MAX_SCREENSHOTS) {
     const remaining = Math.min(MAX_REMOTE_IMAGES, MAX_SCREENSHOTS - ocrInputs.length);
     const candidates = imageUrlsFrom(note).slice(0, remaining);
-    const downloaded = await Promise.allSettled(candidates.map((imageUrl) => fetchImage(imageUrl)));
+    const downloaded = await Promise.allSettled(candidates.map((imageUrl) => fetchImage(imageUrl, signal)));
+    throwIfAborted(signal);
     for (const [index, result] of downloaded.entries()) {
       if (result.status === "fulfilled") {
         ocrInputs.push({ ...result.value, label: `帖子图片 ${index + 1}`, origin: "linked_image" });
+        remoteImageCount += 1;
       } else {
         imageErrors.push(`帖子图片 ${index + 1} 暂时无法下载或未通过图片校验，已继续使用公开正文。`);
       }
@@ -351,15 +406,26 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
 
   const ocr = [];
   for (const input of ocrInputs) {
+    throwIfAborted(signal);
     try {
       ocr.push(await recognizeBuffer(input.buffer, input.label, input.origin));
     } catch {
       imageErrors.push(`${input.label} OCR 失败，已跳过。`);
     }
+    throwIfAborted(signal);
   }
 
-  const combined = [publicText, providedText, ...ocr.map((item) => item.text)].filter(Boolean).join("\n");
-  const topics = inferTopics(combined);
+  const evidenceSources = [
+    publicText && { id: "public-text", text: publicText, reliability: 0.72 },
+    providedText && { id: "user-text", text: providedText, reliability: 0.76 },
+    ...ocr.filter((item) => item.text).map((item, index) => ({
+      id: `ocr-${index + 1}`,
+      text: item.text,
+      reliability: Math.max(0.5, Math.min(0.78, item.confidence / 100))
+    }))
+  ].filter(Boolean);
+  const combined = evidenceSources.map((source) => source.text).join("\n");
+  const topics = inferTopics(evidenceSources);
   if (!combined || !topics.length) {
     throw new InspirationImportError("NO_MAKEUP_EVIDENCE", "已读取帖子，但没有找到足够的妆容步骤证据。可补充帖子文字或上传清晰截图。", 422);
   }
@@ -367,6 +433,7 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
   let llm = { requested: Boolean(useLlm), used: false };
   let llmPlan;
   if (useLlm) {
+    throwIfAborted(signal);
     try {
       const result = await createMinimaxTutorialPlan({
         title,
@@ -374,7 +441,7 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
         topics,
         ocr,
         image: ocrInputs[0]
-      });
+      }, { signal });
       llm = {
         requested: true,
         used: result.used,
@@ -388,15 +455,22 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
         fallbackReason: result.used ? undefined : result.reason
       };
       llmPlan = result.plan;
+      throwIfAborted(signal);
       if (!result.used && result.reason) imageErrors.push(`智能分析未启用：${result.reason} 已使用规则编译器。`);
-    } catch {
+    } catch (error) {
+      throwIfAborted(signal);
       llm = { requested: true, used: false, fallbackReason: "MiniMax 返回失败或未通过能力/安全校验。" };
       imageErrors.push("智能分析暂时失败或返回越界能力，已自动使用规则编译器。此次结果不会再次调用模型。");
     }
   }
 
-  const noteId = cleanText(note.noteId, 80);
-  const canonicalUrl = noteId ? `https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}` : validatePublicPageUrl(url).href;
+  const noteId = cleanText(note?.noteId, 80);
+  const localEvidenceHasher = createHash("sha256").update(providedText);
+  for (const item of ocrInputs) localEvidenceHasher.update(item.buffer.subarray(0, 4_096));
+  const localEvidenceHash = localEvidenceHasher.digest("hex").slice(0, 20);
+  const canonicalUrl = noteId
+    ? `https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}`
+    : originalUrl?.href ?? `urn:wujie:inspiration:${localEvidenceHash}`;
   return {
     schemaVersion: "1.0",
     source: {
@@ -404,7 +478,9 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
       title,
       canonicalUrl,
       extractedAt: new Date().toISOString(),
-      methods: [publicText && "public_text", providedText && "user_text", ocr.some((item) => item.text) && "ocr", llm.used && "llm"].filter(Boolean)
+      methods: [publicText && "public_text", providedText && "user_text", ocr.some((item) => item.text) && "ocr", llm.used && "llm"].filter(Boolean),
+      pageStatus,
+      pageMessage
     },
     topics,
     llm,
@@ -419,7 +495,13 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
       ...imageErrors,
       "这是机器生成的教程草稿；位置提示只覆盖眉、腮红和唇部，其他步骤仅使用字幕、TTS和用户确认。",
       "系统不会判断妆效好坏，也不会复刻作者的完整原文。"
-    ]
+    ],
+    processing: {
+      durationMs: Date.now() - startedAt,
+      screenshotCount: Array.isArray(screenshots) ? Math.min(screenshots.length, MAX_SCREENSHOTS) : 0,
+      ocrSuccessCount: ocr.filter((item) => item.text).length,
+      remoteImageCount
+    }
   };
 }
 
@@ -430,5 +512,17 @@ export async function disposeOcr() {
     await worker.terminate();
   } finally {
     ocrWorkerPromise = undefined;
+  }
+}
+
+/** Warm the local Chinese OCR worker while the server is starting so the
+ * first user's import does not pay the language-model initialization cost. */
+export async function warmOcr() {
+  try {
+    await getOcrWorker();
+    return true;
+  } catch {
+    // Keep lazy retry behavior for a transient startup/resource failure.
+    return false;
   }
 }

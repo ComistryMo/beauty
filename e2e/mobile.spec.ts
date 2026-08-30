@@ -61,7 +61,7 @@ test("手机竖屏和横屏可通过触控使用完整的无相机教程", async
   await expectLargeTouchControls(page);
 
   await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).tap();
-  await expect(page.getByRole("heading", { level: 1, name: "银龄自然气色妆" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "自然气色妆" })).toBeVisible();
   await expect(page.getByText("无相机教程", { exact: true })).toBeVisible();
   await expectNoHorizontalOverflow(page);
   await expectLargeTouchControls(page);
@@ -201,20 +201,21 @@ test("手机相机预检支持竖屏视频、旋转重排和安全关闭", async
     .not.toEqual(canvasBefore);
   // The stage has a 2px border on each edge, so its border box is 4px
   // larger than the absolutely positioned canvas content box.
-  const canvasFit = await page.locator(".camera-stage").evaluate((stage) => {
-    const canvas = stage.querySelector("canvas")!;
-    const stageRect = stage.getBoundingClientRect();
-    const canvasRect = canvas.getBoundingClientRect();
-    return Math.max(
-      Math.abs(stageRect.width - canvasRect.width),
-      Math.abs(stageRect.height - canvasRect.height)
-    );
-  });
-  expect(canvasFit).toBeLessThanOrEqual(5);
+  await expect
+    .poll(() => page.locator(".camera-stage").evaluate((stage) => {
+      const canvas = stage.querySelector("canvas")!;
+      const stageRect = stage.getBoundingClientRect();
+      const canvasRect = canvas.getBoundingClientRect();
+      return Math.max(
+        Math.abs(stageRect.width - canvasRect.width),
+        Math.abs(stageRect.height - canvasRect.height)
+      );
+    }))
+    .toBeLessThanOrEqual(5);
 
   await rotate(page, PORTRAIT);
   await page.getByRole("button", { name: /继续$/ }).tap();
-  await expect(page.getByRole("heading", { level: 1, name: "银龄自然气色妆" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "自然气色妆" })).toBeVisible();
   const gestureSwitch = page.getByRole("checkbox", { name: /张掌进入下一步/ });
   if (await gestureSwitch.isChecked()) await gestureSwitch.uncheck();
   await page.getByRole("button", { name: "开始六步教程" }).tap();

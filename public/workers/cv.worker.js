@@ -9,13 +9,94 @@
 // be fetched from this deployment origin, while optional SDK telemetry and any
 // other off-origin fetch are answered locally without reaching the network.
 const nativeFetch = self.fetch.bind(self);
+const ASSET_FETCH_ATTEMPTS = 3;
+let handLoadAbortController;
+
+function assetResource(url) {
+  if (/vision_wasm_(?:nosimd_)?internal\.wasm(?:$|\?)/.test(url.pathname)) return "runtime";
+  if (url.pathname.endsWith("/face_landmarker.task")) return "face";
+  if (url.pathname.endsWith("/hand_landmarker.task")) return "hand";
+  return undefined;
+}
+
+function postLoadProgress(resource, stage, loadedBytes, totalBytes, attempt = 1) {
+  if (!resource || !activeSessionId) return;
+  self.postMessage({
+    type: "LOAD_PROGRESS",
+    sessionId: activeSessionId,
+    progress: { resource, stage, loadedBytes, totalBytes, attempt }
+  });
+}
+
+async function fetchAssetWithProgress(input, init, resolved, resource) {
+  let lastError;
+  for (let attempt = 1; attempt <= ASSET_FETCH_ATTEMPTS; attempt += 1) {
+    if (attempt > 1) {
+      postLoadProgress(resource, "retrying", 0, undefined, attempt);
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt - 1)));
+    }
+    try {
+      const response = await nativeFetch(input, init);
+      if (!response.ok) {
+        if (response.status >= 500 && attempt < ASSET_FETCH_ATTEMPTS) continue;
+        return response;
+      }
+      if (!response.body) return response;
+      const declaredTotal = Number(response.headers.get("x-uncompressed-length") || response.headers.get("content-length"));
+      const totalBytes = Number.isFinite(declaredTotal) && declaredTotal > 0 ? declaredTotal : undefined;
+      const reader = response.body.getReader();
+      const chunks = [];
+      let loadedBytes = 0;
+      let lastReportedAt = 0;
+      postLoadProgress(resource, "downloading", 0, totalBytes, attempt);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loadedBytes += value.byteLength;
+        const now = performance.now();
+        if (now - lastReportedAt >= 120 || (totalBytes && loadedBytes >= totalBytes)) {
+          postLoadProgress(resource, "downloading", loadedBytes, totalBytes, attempt);
+          lastReportedAt = now;
+        }
+      }
+      postLoadProgress(resource, "downloading", loadedBytes, totalBytes ?? loadedBytes, attempt);
+      postLoadProgress(resource, "initializing", loadedBytes, totalBytes ?? loadedBytes, attempt);
+      const headers = new Headers(response.headers);
+      // Fetch has already decoded gzip. The reconstructed in-memory response
+      // must describe the decoded bytes, not ask the consumer to decode twice.
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(new Blob(chunks), {
+        status: response.status,
+        statusText: response.statusText,
+        headers
+      });
+    } catch (error) {
+      // An explicit Hand downgrade/disable must stop immediately. Retrying an
+      // intentionally aborted optional model would keep Face inference stuck
+      // behind the serialized Worker operation.
+      if (resource === "hand" && init?.signal?.aborted) throw error;
+      lastError = error;
+      if (attempt === ASSET_FETCH_ATTEMPTS) break;
+    }
+  }
+  throw new Error(`${resource} resource download failed after ${ASSET_FETCH_ATTEMPTS} attempts: ${safeMessage(lastError)}`);
+}
+
 self.fetch = (input, init) => {
   const rawUrl = input instanceof Request ? input.url : String(input);
   const resolved = new URL(rawUrl, self.location.href);
   if (resolved.origin !== self.location.origin) {
     return Promise.resolve(new Response(null, { status: 204, statusText: "Blocked by local-only policy" }));
   }
-  return nativeFetch(input, init);
+  const resource = assetResource(resolved);
+  const fetchInit = resource === "hand" && handLoadAbortController
+    ? { ...init, signal: handLoadAbortController.signal }
+    : init;
+  return resource
+    ? fetchAssetWithProgress(input, fetchInit, resolved, resource)
+    : nativeFetch(input, fetchInit);
 };
 
 importScripts("../assets/mediapipe/vision_bundle.js");
@@ -40,6 +121,7 @@ let handLatencies = [];
 let faceCalls = 0;
 let handCalls = 0;
 let handSuppressedByMissingFace = false;
+let handInitializationGeneration = 0;
 let disposed = false;
 let lastFaceTimestamp = -1;
 let lastHandTimestamp = -1;
@@ -208,16 +290,24 @@ async function initializeFace(preferGpu) {
   throw lastError;
 }
 
-async function initializeHand() {
-  if (handLandmarker) return;
+function cancelHandInitialization() {
+  handsEnabled = false;
+  handInitializationGeneration += 1;
+  handLoadAbortController?.abort();
+  handLoadAbortController = undefined;
+}
+
+async function initializeHand(generation) {
+  if (handLandmarker) return true;
   const delegates = faceDelegate === "GPU" ? ["GPU", "CPU"] : ["CPU"];
   let lastError;
   for (const selectedDelegate of delegates) {
+    if (!handsEnabled || generation !== handInitializationGeneration) return false;
     try {
       handLandmarker?.close();
     } catch {}
     try {
-      handLandmarker = await Vision.HandLandmarker.createFromOptions(fileset, {
+      const candidate = await Vision.HandLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: handModelUrl, delegate: selectedDelegate },
         runningMode: "VIDEO",
         canvas: new OffscreenCanvas(1, 1),
@@ -226,9 +316,17 @@ async function initializeHand() {
         minHandPresenceConfidence: 0.5,
         minTrackingConfidence: 0.5
       });
+      if (!handsEnabled || generation !== handInitializationGeneration) {
+        try {
+          candidate.close();
+        } catch {}
+        return false;
+      }
+      handLandmarker = candidate;
       handDelegate = selectedDelegate;
-      return;
+      return true;
     } catch (error) {
+      if (!handsEnabled || generation !== handInitializationGeneration) return false;
       lastError = error;
     }
   }
@@ -258,11 +356,13 @@ async function initialize(message) {
   }
   try {
     fileset = await Vision.FilesetResolver.forVisionTasks(message.wasmRootUrl);
+    postLoadProgress("runtime", "initializing", undefined, undefined, 1);
   } catch (error) {
     postError("WASM_LOAD_FAILED", false, error);
     return;
   }
   try {
+    postLoadProgress("face", "initializing", undefined, undefined, 1);
     await initializeFace(message.preferGpu);
     // Model bootstrap time is not runtime throughput. Start the first metrics
     // window only after Face inference is actually ready.
@@ -388,7 +488,7 @@ function processFrame(message) {
 
 function dispose() {
   disposed = true;
-  handsEnabled = false;
+  cancelHandInitialization();
   try {
     handLandmarker?.close();
   } catch {}
@@ -414,9 +514,18 @@ async function handleMessage(message) {
       case "ENABLE_HANDS":
         if (message.sessionId !== activeSessionId) return;
         handsEnabled = message.enabled;
+        if (!handsEnabled) {
+          self.postMessage({ type: "HAND_DISABLED", sessionId: activeSessionId });
+          break;
+        }
         if (handsEnabled && !handLandmarker) {
+          const generation = ++handInitializationGeneration;
+          const controller = new AbortController();
+          handLoadAbortController = controller;
           try {
-            await initializeHand();
+            postLoadProgress("hand", "initializing", undefined, undefined, 1);
+            const ready = await initializeHand(generation);
+            if (!ready || !handsEnabled || generation !== handInitializationGeneration) break;
             self.postMessage({
               type: "READY",
               sessionId: activeSessionId,
@@ -435,6 +544,8 @@ async function handleMessage(message) {
           } catch (error) {
             handsEnabled = false;
             postError("HAND_MODEL_INIT_FAILED", true, error);
+          } finally {
+            if (handLoadAbortController === controller) handLoadAbortController = undefined;
           }
         }
         break;
@@ -469,7 +580,18 @@ async function handleMessage(message) {
 // initialization must never overlap a Face inference call in the same Worker.
 let operation = Promise.resolve();
 self.onmessage = (event) => {
+  const message = event.data;
+  // Cancellation cannot wait behind a stalled lazy Hand download in the
+  // serialized queue. Abort it synchronously, then queue normal cleanup.
+  if (
+    message?.sessionId === activeSessionId &&
+    ((message.type === "ENABLE_HANDS" && !message.enabled) ||
+      (message.type === "SET_QUALITY" && message.quality !== "preferred") ||
+      message.type === "DISPOSE")
+  ) {
+    cancelHandInitialization();
+  }
   operation = operation
-    .then(() => handleMessage(event.data))
+    .then(() => handleMessage(message))
     .catch((error) => postError("INTERNAL_STATE_ERROR", false, error));
 };

@@ -1,5 +1,22 @@
 import type { PostPrecheckPhase, QualityLevel, SessionPhase, SessionState, SpeechPersona, SpeechProvider } from "../domain/types";
 
+// The product contract is deliberately a six-step routine: five guided
+// modules followed by review. Reducer actions can be triggered by imported
+// drafts, browser events, or future integrations, so keep runtime values
+// inside that contract even if a caller bypasses TypeScript.
+const LAST_STEP_INDEX = 5;
+const LAST_GUIDED_STEP_INDEX = 4;
+
+function safeStepIndex(value: unknown, fallback = 0): number {
+  if (!Number.isInteger(value)) return fallback;
+  return Math.max(0, Math.min(LAST_STEP_INDEX, value as number));
+}
+
+function safeGuidedStepIndex(value: unknown): number {
+  if (!Number.isInteger(value)) return LAST_GUIDED_STEP_INDEX;
+  return Math.max(0, Math.min(LAST_GUIDED_STEP_INDEX, value as number));
+}
+
 export function createSessionId(): string {
   const cryptoApi = globalThis.crypto;
   if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
@@ -12,21 +29,29 @@ export function createSessionId(): string {
 }
 
 export type SessionAction =
-  | { type: "START_CAMERA"; sessionId: string }
+  | {
+      type: "START_CAMERA";
+      sessionId: string;
+      initialStepIndex?: number;
+      /** A call that is already teaching should resume guidance after precheck. */
+      returnPhase?: PostPrecheckPhase;
+    }
   | { type: "CAMERA_GRANTED" }
   | { type: "VISION_FACE_READY" }
   | { type: "VISION_HAND_READY" }
   | { type: "ENTER_PRECHECK"; returnPhase?: PostPrecheckPhase }
   | { type: "REENTER_PRECHECK"; returnPhase: PostPrecheckPhase; notice?: string }
-  | { type: "USE_FALLBACK"; reason?: string }
+  | { type: "USE_FALLBACK"; reason?: string; currentStepIndex?: number }
   | { type: "USE_MIRROR_FALLBACK"; reason: string }
   | { type: "PRECHECK_CONTINUE" }
-  | { type: "START_ROUTINE" }
+  | { type: "START_ROUTINE"; startStepIndex?: number }
   | { type: "NEXT_STEP"; lastGuidedIndex: number }
   | { type: "PREVIOUS_STEP" }
   | { type: "PAUSE" }
   | { type: "RESUME" }
   | { type: "OPEN_REVIEW" }
+  /** Stop camera resources while a still-active assistant call remains open. */
+  | { type: "RETURN_TO_CALL"; currentStepIndex?: number; notice?: string }
   | { type: "COMPLETE" }
   | { type: "REQUEST_EXIT" }
   | { type: "CANCEL_EXIT" }
@@ -51,7 +76,10 @@ export function createInitialSession(notice?: string): SessionState {
     cameraStatus: "off",
     visionStatus: "idle",
     gestureEnabled: true,
-    ttsEnabled: false,
+    // A voice-first companion should speak after the user explicitly starts a
+    // call. The default engine remains the on-device browser voice; selecting
+    // MiniMax is still an independent, explicit choice.
+    ttsEnabled: true,
     speechProvider: "local",
     speechPersona: "gentle",
     speechRate: 0.75,
@@ -73,10 +101,10 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         sessionId: action.sessionId,
         phase: "cameraStarting",
         mode: "camera",
-        currentStepIndex: 0,
+        currentStepIndex: safeStepIndex(action.initialStepIndex),
         cameraStatus: "starting",
         visionStatus: "loading",
-        afterPrecheckPhase: undefined,
+        afterPrecheckPhase: action.returnPhase,
         error: undefined,
         notice: undefined
       };
@@ -105,7 +133,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         ...state,
         phase: "fallbackTutorial",
         mode: "fallback",
-        currentStepIndex: 0,
+        currentStepIndex: safeStepIndex(action.currentStepIndex),
         cameraStatus: "ended",
         visionStatus: "degraded",
         gestureEnabled: false,
@@ -117,9 +145,12 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case "USE_MIRROR_FALLBACK":
       return {
         ...state,
-        phase: (["routineIntro", "guiding", "paused", "review"] as SessionPhase[]).includes(state.phase)
-          ? state.phase
-          : "routineIntro",
+        phase:
+          state.phase === "cameraStarting" && state.afterPrecheckPhase
+            ? state.afterPrecheckPhase
+            : (["routineIntro", "guiding", "paused", "review"] as SessionPhase[]).includes(state.phase)
+              ? state.phase
+              : "routineIntro",
         mode: "camera",
         cameraStatus: "active",
         visionStatus: "degraded",
@@ -136,23 +167,50 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         afterPrecheckPhase: undefined
       };
     case "START_ROUTINE":
-      return { ...state, phase: "guiding", currentStepIndex: 0, notice: undefined };
+      return {
+        ...state,
+        phase: "guiding",
+        currentStepIndex: safeStepIndex(action.startStepIndex, safeStepIndex(state.currentStepIndex)),
+        notice: undefined
+      };
     case "NEXT_STEP":
-      if (state.currentStepIndex >= action.lastGuidedIndex) {
-        return { ...state, phase: "review", currentStepIndex: action.lastGuidedIndex + 1 };
+      {
+        const currentStepIndex = safeStepIndex(state.currentStepIndex);
+        const lastGuidedIndex = safeGuidedStepIndex(action.lastGuidedIndex);
+        if (currentStepIndex >= lastGuidedIndex) {
+          return { ...state, phase: "review", currentStepIndex: lastGuidedIndex + 1 };
+        }
+        return { ...state, currentStepIndex: currentStepIndex + 1 };
       }
-      return { ...state, currentStepIndex: state.currentStepIndex + 1 };
     case "PREVIOUS_STEP":
       if (state.phase === "review") {
-        return { ...state, phase: "guiding", currentStepIndex: Math.max(0, state.currentStepIndex - 1) };
+        return { ...state, phase: "guiding", currentStepIndex: Math.max(0, safeStepIndex(state.currentStepIndex) - 1) };
       }
-      return { ...state, currentStepIndex: Math.max(0, state.currentStepIndex - 1) };
+      return { ...state, currentStepIndex: Math.max(0, safeStepIndex(state.currentStepIndex) - 1) };
     case "PAUSE":
       return state.phase === "guiding" ? { ...state, phase: "paused" } : state;
     case "RESUME":
       return state.phase === "paused" ? { ...state, phase: "guiding" } : state;
     case "OPEN_REVIEW":
       return { ...state, phase: "review" };
+    case "RETURN_TO_CALL":
+      return {
+        ...state,
+        phase: "consent",
+        mode: "fallback",
+        // Returning from the mirror must not silently discard the step the
+        // user was working on. The call overlay keeps its own pointer, while
+        // this value lets the static tutorial resume at the same step if the
+        // user later chooses to continue without the camera.
+        currentStepIndex: safeStepIndex(action.currentStepIndex, safeStepIndex(state.currentStepIndex)),
+        cameraStatus: "ended",
+        visionStatus: "idle",
+        qualityLevel: "preferred",
+        afterPrecheckPhase: undefined,
+        resumePhase: undefined,
+        error: undefined,
+        notice: action.notice
+      };
     case "COMPLETE":
       return { ...state, phase: "completed", cameraStatus: "ended", visionStatus: "idle" };
     case "REQUEST_EXIT":

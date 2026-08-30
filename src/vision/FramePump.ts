@@ -64,6 +64,12 @@ export class FramePump {
   private lastVideoTime = -1;
   private consecutiveCaptureFailures = 0;
   private runGeneration = 0;
+  // WebKit builds differ in which createImageBitmap overloads they expose.
+  // Remember the first successful/failing path so a device that rejects the
+  // crop overload does not pay for an exception on every captured frame.
+  private captureStrategy: "crop-resize" | "resize-only" | "canvas-resize" | "full" = "crop-resize";
+  private resizeCanvas?: HTMLCanvasElement;
+  private resizeContext?: CanvasRenderingContext2D;
 
   constructor(
     video: HTMLVideoElement,
@@ -81,12 +87,27 @@ export class FramePump {
     if (this.running || this.quality === "static") return;
     this.running = true;
     this.runGeneration += 1;
+    // A retry is a fresh capture session.  Do not inherit a stale cadence
+    // timestamp or failure streak from the previous session, especially on
+    // RAF-only browsers where the video time can remain unchanged for a few
+    // frames after resume.
+    this.lastCaptureAt = -Infinity;
+    this.lastVideoTime = -1;
+    this.consecutiveCaptureFailures = 0;
     this.schedule(this.runGeneration);
   }
 
   stop(): void {
     this.running = false;
     this.runGeneration += 1;
+    // `createImageBitmap(video, …)` may remain pending while Safari is
+    // waiting for a camera frame or a permission transition.  Clear the
+    // back-pressure flag so a later start can capture again.  The completion
+    // handler below is generation-aware and therefore cannot clear a newer
+    // run's flag when that stale promise settles.
+    this.capturePending = false;
+    this.lastCaptureAt = -Infinity;
+    this.lastVideoTime = -1;
     if (this.callbackHandle !== undefined) this.video.cancelVideoFrameCallback?.(this.callbackHandle);
     if (this.rafHandle !== undefined) cancelAnimationFrame(this.rafHandle);
     this.callbackHandle = undefined;
@@ -141,32 +162,55 @@ export class FramePump {
         }
       })
       .finally(() => {
-        this.capturePending = false;
+        // A stopped generation must not race with a newly-started generation.
+        // `stop()` already released the old flag; only the current run may
+        // release its own in-flight capture.
+        if (generation === this.runGeneration) this.capturePending = false;
       });
   }
 
   private async capture(maxWidth: number, maxHeight: number, atMs: number, generation: number): Promise<void> {
     let bitmap: ImageBitmap;
-    try {
-      const dimensions = fitCaptureDimensions(
-        this.video.videoWidth,
-        this.video.videoHeight,
-        maxWidth,
-        maxHeight
-      );
-      bitmap = await createImageBitmap(
-        this.video,
-        0,
-        0,
-        this.video.videoWidth,
-        this.video.videoHeight,
-        {
-          resizeWidth: dimensions.width,
-          resizeHeight: dimensions.height,
-          resizeQuality: "low"
-        }
-      );
-    } catch {
+    const dimensions = fitCaptureDimensions(
+      this.video.videoWidth,
+      this.video.videoHeight,
+      maxWidth,
+      maxHeight
+    );
+    if (this.captureStrategy === "crop-resize") {
+      try {
+        bitmap = await createImageBitmap(
+          this.video,
+          0,
+          0,
+          this.video.videoWidth,
+          this.video.videoHeight,
+          {
+            resizeWidth: dimensions.width,
+            resizeHeight: dimensions.height,
+            resizeQuality: "low"
+          }
+        );
+      } catch {
+        // A few Safari builds reject the crop overload but still support the
+        // resize-only overload. Downgrade once; do not repeat the exception on
+        // every frame of a long tutorial.
+        this.captureStrategy = "resize-only";
+        bitmap = await this.captureWithResizeFallback(dimensions);
+      }
+    } else if (this.captureStrategy === "resize-only") {
+      bitmap = await this.captureWithResizeFallback(dimensions);
+    } else if (this.captureStrategy === "canvas-resize") {
+      try {
+        bitmap = await this.captureWithCanvasFallback(dimensions);
+      } catch {
+        // Keep one last compatibility path for older browsers whose canvas
+        // ImageBitmap overload is unavailable. It is intentionally selected
+        // only after all bounded resize paths fail.
+        this.captureStrategy = "full";
+        bitmap = await createImageBitmap(this.video);
+      }
+    } else {
       bitmap = await createImageBitmap(this.video);
     }
     if (!this.running || generation !== this.runGeneration) {
@@ -174,5 +218,46 @@ export class FramePump {
       return;
     }
     this.client.process(bitmap, atMs);
+  }
+
+  private async captureWithResizeFallback(dimensions: CaptureDimensions): Promise<ImageBitmap> {
+    try {
+      return await createImageBitmap(this.video, {
+        resizeWidth: dimensions.width,
+        resizeHeight: dimensions.height,
+        resizeQuality: "low"
+      });
+    } catch {
+      // Prefer a bounded canvas copy over sending a full-resolution phone
+      // frame to the Worker. Some Safari versions reject both video overloads
+      // but can still create an ImageBitmap from a regular canvas.
+      this.captureStrategy = "canvas-resize";
+      try {
+        return await this.captureWithCanvasFallback(dimensions);
+      } catch {
+        // Keep the final fallback for older implementations that reject the
+        // canvas path as well. It is selected once and then reused; callers
+        // still get the existing persistent-failure downgrade if this path
+        // itself cannot capture a frame.
+        this.captureStrategy = "full";
+        return createImageBitmap(this.video);
+      }
+    }
+  }
+
+  private async captureWithCanvasFallback(dimensions: CaptureDimensions): Promise<ImageBitmap> {
+    if (typeof document === "undefined") throw new Error("Canvas capture is unavailable");
+    if (!this.resizeCanvas) {
+      this.resizeCanvas = document.createElement("canvas");
+      this.resizeCanvas.setAttribute("aria-hidden", "true");
+      this.resizeContext = this.resizeCanvas.getContext("2d", { alpha: false }) ?? undefined;
+    }
+    const canvas = this.resizeCanvas;
+    const context = this.resizeContext;
+    if (!context) throw new Error("Canvas 2D context is unavailable");
+    if (canvas.width !== dimensions.width) canvas.width = dimensions.width;
+    if (canvas.height !== dimensions.height) canvas.height = dimensions.height;
+    context.drawImage(this.video, 0, 0, dimensions.width, dimensions.height);
+    return createImageBitmap(canvas);
   }
 }

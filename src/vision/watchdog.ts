@@ -1,5 +1,11 @@
 export type VisionTimeoutKind = "init" | "frame";
 
+// A cold mobile visit must fetch and compile the self-hosted WASM and face
+// model. This can legitimately take tens of seconds over a remote tailnet.
+// Keep frame timeouts strict, but do not mistake a slow first download for a
+// broken model.
+export const VISION_INIT_TIMEOUT_MS = 75_000;
+
 export class VisionWatchdog {
   private initHandle?: number;
   private frameHandle?: number;
@@ -8,7 +14,7 @@ export class VisionWatchdog {
 
   constructor(private readonly onTimeout: (kind: VisionTimeoutKind) => void) {}
 
-  armInit(timeoutMs = 15_000): void {
+  armInit(timeoutMs = VISION_INIT_TIMEOUT_MS): void {
     this.clearInit();
     const token = ++this.initToken;
     this.initHandle = window.setTimeout(() => {

@@ -20,6 +20,11 @@ export class SpeechService {
   private voice?: SpeechSynthesisVoice;
   private currentText = "";
   private currentRate: SpeechRate = 1;
+  private volume = 1;
+  // speechSynthesis.cancel() may dispatch the previous utterance's end/error
+  // callback asynchronously. Ignore callbacks from an older generation so a
+  // rapid “再讲一遍/下一步” cannot overwrite the status of the new utterance.
+  private generation = 0;
   private statusCallback?: (status: SpeechStatus) => void;
 
   constructor(statusCallback?: (status: SpeechStatus) => void) {
@@ -50,6 +55,7 @@ export class SpeechService {
   selectVoice(voiceURI: string): boolean {
     const selected = this.localChineseVoices().find((candidate) => candidate.voiceURI === voiceURI);
     if (!selected) return false;
+    if (this.voice?.voiceURI !== selected.voiceURI) this.cancel();
     this.voice = selected;
     this.emitStatus();
     return true;
@@ -63,18 +69,28 @@ export class SpeechService {
       this.emitStatus();
       return false;
     }
+    const generation = ++this.generation;
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = this.voice.lang;
     utterance.voice = this.voice;
     utterance.rate = rate;
     utterance.pitch = 1;
-    utterance.volume = 1;
-    utterance.onend = () => this.emitStatus();
-    utterance.onerror = () => this.emitStatus();
+    utterance.volume = this.volume;
+    utterance.onend = () => {
+      if (generation === this.generation) this.emitStatus();
+    };
+    utterance.onerror = () => {
+      if (generation === this.generation) this.emitStatus();
+    };
     window.speechSynthesis.speak(utterance);
     this.emitStatus();
     return true;
+  }
+
+  /** Set the requested media loudness without pretending to control OS volume. */
+  setVolume(volume: number): void {
+    this.volume = Math.max(0, Math.min(1, volume));
   }
 
   replay(): boolean {
@@ -92,6 +108,7 @@ export class SpeechService {
   }
 
   cancel(): void {
+    this.generation += 1;
     if (this.supported) window.speechSynthesis.cancel();
     this.emitStatus();
   }
@@ -104,14 +121,19 @@ export class SpeechService {
   private refreshVoices = (): void => {
     if (!this.supported) return;
     const voices = this.localChineseVoices();
-    this.voice = voices.find((candidate) => candidate.voiceURI === this.voice?.voiceURI) ?? voices[0];
+    this.voice = voices.find((candidate) => candidate.voiceURI === this.voice?.voiceURI) ?? preferredChineseVoice(voices);
     this.emitStatus();
   };
 
   private localChineseVoices(): SpeechSynthesisVoice[] {
     return window.speechSynthesis
       .getVoices()
-      .filter((candidate) => /^zh(?:-CN|-Hans)/i.test(candidate.lang) && candidate.localService === true);
+      // Safari/iOS has shipped builds where `localService` is omitted even
+      // for an on-device system voice. Treat an unknown value as usable, but
+      // continue to exclude voices explicitly marked as remote: the latter
+      // can incur a network request and would violate our local-first
+      // fallback contract.
+      .filter((candidate) => isChineseVoice(candidate) && candidate.localService !== false);
   }
 
   private emitStatus(): void {
@@ -125,4 +147,29 @@ export class SpeechService {
       paused: this.supported ? window.speechSynthesis.paused : false
     });
   }
+}
+
+/**
+ * iOS exposes different Chinese locale tags depending on the installed
+ * language pack and region (`zh-CN`, `zh-Hans`, `zh-TW`, `zh-HK`, and, on some
+ * builds, `cmn`/`yue`). The tutorial is written in Mandarin, so Simplified
+ * Mandarin is preferred, but a local Chinese voice is still a useful and
+ * private fallback when that pack is not installed.
+ */
+function isChineseVoice(voice: SpeechSynthesisVoice): boolean {
+  const lang = String(voice.lang ?? "").trim().toLowerCase().replace(/_/g, "-");
+  return /^(?:zh|cmn|yue)(?:-|$)/.test(lang);
+}
+
+function preferredChineseVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | undefined {
+  return [...voices].sort((left, right) => chineseVoiceRank(left) - chineseVoiceRank(right))[0];
+}
+
+function chineseVoiceRank(voice: SpeechSynthesisVoice): number {
+  const lang = String(voice.lang ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (/^(?:zh-(?:cn|hans)|cmn(?:-|$))/.test(lang)) return 0;
+  if (/^zh-(?:sg|my)/.test(lang)) return 1;
+  if (/^zh-(?:tw|hk|hant)/.test(lang)) return 2;
+  if (/^yue(?:-|$)/.test(lang)) return 3;
+  return 4;
 }

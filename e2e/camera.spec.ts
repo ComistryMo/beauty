@@ -70,13 +70,25 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
 
   await page.goto("/");
   await page.getByRole("button", { name: "同意并开启镜子" }).click();
-  await expect(page.getByRole("heading", { level: 1, name: "正在加载本地分析" })).toBeVisible();
+  // A warm browser/server cache can complete the transient loading screen
+  // before the next assertion. Accept either observable download progress or
+  // the completed preflight state; the response waits below still prove that
+  // the real self-hosted model and WASM were requested successfully.
+  await expect.poll(async () => {
+    const progress = await page.getByRole("progressbar", { name: /下载进度/ }).count();
+    const preflight = await page.getByRole("heading", { level: 1, name: "调整画面" }).count();
+    return progress + preflight;
+  }, { timeout: 30_000 }).toBeGreaterThan(0);
   await expect
     .poll(() => page.locator(".camera-video").evaluate((video: HTMLVideoElement) => video.videoWidth))
     .toBe(640);
   await Promise.all([faceModel, wasm]);
   const preflightHeading = page.getByRole("heading", { level: 1, name: "调整画面" });
   await expect(preflightHeading).toBeVisible({ timeout: 60_000 });
+  // Direct camera entry from the landing page is not an assistant call; the
+  // call-only floating control must not appear until the user explicitly
+  // starts the phone-style assistant flow.
+  await expect(page.locator(".floating-assistant")).toHaveCount(0);
   await expect(preflightHeading).toBeFocused();
   await expect(page.getByText(/摄像头使用中/)).toBeVisible();
   // This copy is only produced after a frame has crossed the classic Worker,
@@ -100,7 +112,7 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   await expect.poll(async () => (await cameraStage.boundingBox())!.height).toBeGreaterThan(defaultStageHeight - 2);
 
   await page.getByRole("button", { name: /继续$/ }).click();
-  const routineHeading = page.getByRole("heading", { level: 1, name: "银龄自然气色妆" });
+  const routineHeading = page.getByRole("heading", { level: 1, name: "自然气色妆" });
   await expect(routineHeading).toBeVisible();
   await expect(routineHeading).toBeFocused();
 
@@ -222,7 +234,7 @@ test("缺少本地视觉 API 时仍保留实时镜面并进入按钮教程", asy
   await expect(page.getByRole("button", { name: "同意并开启镜子" })).toBeEnabled();
   await page.getByRole("button", { name: "同意并开启镜子" }).click();
 
-  await expect(page.getByRole("heading", { level: 1, name: "银龄自然气色妆" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "自然气色妆" })).toBeVisible();
   await expect(page.getByText(/已保留实时镜面并切换为按钮教程/)).toBeVisible();
   await expect.poll(() => page.locator(".camera-video").evaluate((video: HTMLVideoElement) => video.videoHeight)).toBe(640);
 

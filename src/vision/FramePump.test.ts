@@ -79,6 +79,79 @@ describe("FramePump lifecycle", () => {
     );
   });
 
+  it("tries the resize-only overload before a full-resolution fallback", async () => {
+    const video = fakeVideo(3_840, 2_160);
+    const client = fakeClient();
+    const bitmap = { close: vi.fn() } as unknown as ImageBitmap;
+    const createBitmap = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("crop overload unsupported"))
+      .mockResolvedValueOnce(bitmap);
+    vi.stubGlobal("createImageBitmap", createBitmap);
+    const pump = new FramePump(video.video, client, "preferred");
+
+    pump.start();
+    video.fire(1_000);
+    await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(1));
+
+    expect(createBitmap).toHaveBeenNthCalledWith(2, video.video, {
+      resizeWidth: 640,
+      resizeHeight: 360,
+      resizeQuality: "low"
+    });
+  });
+
+  it("uses a bounded canvas copy when Safari rejects both video resize overloads", async () => {
+    const video = fakeVideo(3_840, 2_160);
+    const client = fakeClient();
+    const bitmap = { close: vi.fn() } as unknown as ImageBitmap;
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage
+    } as unknown as CanvasRenderingContext2D);
+    const createBitmap = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("crop overload unsupported"))
+      .mockRejectedValueOnce(new Error("resize overload unsupported"))
+      .mockResolvedValueOnce(bitmap);
+    vi.stubGlobal("createImageBitmap", createBitmap);
+    const pump = new FramePump(video.video, client, "preferred");
+
+    pump.start();
+    video.fire(1_000);
+    await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(1));
+
+    const canvas = createBitmap.mock.calls[2][0] as HTMLCanvasElement;
+    expect(canvas).toBeInstanceOf(HTMLCanvasElement);
+    expect(canvas.width).toBe(640);
+    expect(canvas.height).toBe(360);
+    expect(drawImage).toHaveBeenCalledWith(video.video, 0, 0, 640, 360);
+  });
+
+  it("remembers a Safari overload downgrade instead of retrying the rejected crop path", async () => {
+    const video = fakeVideo(3_840, 2_160);
+    const client = fakeClient();
+    const bitmap = { close: vi.fn() } as unknown as ImageBitmap;
+    const createBitmap = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("crop overload unsupported"))
+      .mockResolvedValue(bitmap);
+    vi.stubGlobal("createImageBitmap", createBitmap);
+    const pump = new FramePump(video.video, client, "preferred");
+
+    pump.start();
+    video.fire(1_000);
+    await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(1));
+    video.fire(1_034);
+    await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(2));
+
+    expect(createBitmap).toHaveBeenCalledTimes(3);
+    expect(createBitmap.mock.calls[2]).toEqual([
+      video.video,
+      { resizeWidth: 640, resizeHeight: 360, resizeQuality: "low" }
+    ]);
+  });
+
   it("captures preferred quality at a 30 fps cadence", async () => {
     const video = fakeVideo();
     const client = fakeClient();
@@ -160,5 +233,39 @@ describe("FramePump lifecycle", () => {
 
     expect(client.process).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("can capture again after restarting while an old bitmap is still pending", async () => {
+    const video = fakeVideo();
+    const client = fakeClient();
+    const firstClose = vi.fn();
+    const secondClose = vi.fn();
+    const firstBitmap = { close: firstClose } as unknown as ImageBitmap;
+    const secondBitmap = { close: secondClose } as unknown as ImageBitmap;
+    const resolvers: Array<(bitmap: ImageBitmap) => void> = [];
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(() => new Promise<ImageBitmap>((resolve) => resolvers.push(resolve)))
+    );
+    const pump = new FramePump(video.video, client, "preferred");
+
+    pump.start();
+    video.fire(1_000);
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+
+    // Simulate Safari leaving the first capture unresolved while the user
+    // pauses and immediately retries the camera/tutorial.
+    pump.stop();
+    pump.start();
+    video.fire(2_000);
+    await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+
+    resolvers[1](secondBitmap);
+    await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(1));
+    resolvers[0](firstBitmap);
+    await vi.waitFor(() => expect(firstClose).toHaveBeenCalledTimes(1));
+
+    expect(client.process).toHaveBeenCalledWith(secondBitmap, 2_000);
+    expect(secondClose).not.toHaveBeenCalled();
   });
 });

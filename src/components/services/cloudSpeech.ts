@@ -1,4 +1,4 @@
-import type { SpeechPersona } from "../domain/types";
+import type { SpeechPersona } from "../../domain/types";
 
 export interface CloudSpeechRequest {
   routineId: string;
@@ -39,6 +39,27 @@ const EMPTY_STATUS: CloudSpeechStatus = {
 };
 const MAX_CACHED_CLIPS = 18;
 
+function timeoutSignal(milliseconds: number): AbortSignal {
+  if (typeof AbortSignal.timeout === "function") return AbortSignal.timeout(milliseconds);
+  const controller = new AbortController();
+  window.setTimeout(() => controller.abort(), milliseconds);
+  return controller.signal;
+}
+
+function combineAbortSignals(primary: AbortSignal, timeoutMilliseconds: number): AbortSignal {
+  const timeout = timeoutSignal(timeoutMilliseconds);
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([primary, timeout]);
+  const combined = new AbortController();
+  const forward = (signal: AbortSignal) => {
+    const abort = () => combined.abort(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  };
+  forward(primary);
+  forward(timeout);
+  return combined.signal;
+}
+
 export class CloudSpeechService {
   private readonly audio: HTMLAudioElement;
   private readonly statusCallback?: (status: CloudSpeechStatus) => void;
@@ -51,6 +72,15 @@ export class CloudSpeechService {
   private requestGeneration = 0;
   private activeRequest?: CloudSpeechRequest;
   private activeRate = 1;
+  private volume = 1;
+  private activeFetchController?: AbortController;
+  private activeClipKey?: string;
+  /**
+   * `HTMLAudioElement.pause()` cannot cancel a request that is still waiting
+   * for its Blob. Keep an explicit intent flag so a slow mobile connection
+   * never starts speaking after the user has already pressed pause.
+   */
+  private pauseRequested = false;
   private disposed = false;
 
   constructor(
@@ -73,9 +103,10 @@ export class CloudSpeechService {
     try {
       const response = await fetchImpl("/api/speech/config", {
         headers: { accept: "application/json" },
-        signal: AbortSignal.timeout(5_000)
+        signal: timeoutSignal(5_000)
       });
       const payload = await response.json() as { ok?: boolean; config?: SpeechConfig };
+      if (this.disposed) return;
       if (!response.ok || !payload.ok || !payload.config) throw new Error("AI 语音配置不可用。");
       this.config = payload.config;
       this.setStatus({
@@ -86,6 +117,7 @@ export class CloudSpeechService {
         error: undefined
       });
     } catch {
+      if (this.disposed) return;
       this.config = undefined;
       this.setStatus({ configLoaded: true, dynamicAvailable: false, fixedAssetCount: 0, error: "AI 语音服务不可用，已保留设备语音。" });
     }
@@ -112,14 +144,24 @@ export class CloudSpeechService {
       // Some browsers reject silent unlock. The first explicit replay button
       // remains a user-gesture path and local TTS remains available.
     } finally {
-      this.audio.volume = 1;
+      // Restore the app-selected volume. Unlock is often called from a
+      // provider switch while the user has already chosen the quieter
+      // playback setting; forcing 1 here made the next clip unexpectedly
+      // loud on mobile Safari.
+      this.audio.volume = this.volume;
       this.urlApi.revokeObjectURL(url);
     }
   }
 
   async speak(request: CloudSpeechRequest, playbackRate: number, fetchImpl: typeof fetch = fetch): Promise<boolean> {
     if (!this.canSpeak(request) || this.disposed) return false;
+    // A caller may replace an instruction without going through cancel()
+    // (for example a rapid replay/step change). Abort the old download before
+    // looking up the cache so the new request cannot inherit a rejected,
+    // already-cancelled Promise.
+    this.abortPendingFetch();
     const generation = ++this.requestGeneration;
+    this.pauseRequested = false;
     this.audio.pause();
     this.activeRequest = request;
     this.activeRate = playbackRate;
@@ -129,6 +171,12 @@ export class CloudSpeechService {
       if (generation !== this.requestGeneration || this.disposed) return false;
       this.audio.src = source;
       this.audio.playbackRate = playbackRate;
+      if (this.pauseRequested) {
+        // Keep the decoded clip ready for an explicit Continue/Resume click,
+        // but do not invoke autoplay while the user has requested a pause.
+        this.setStatus({ loading: false, speaking: false, paused: true, error: undefined });
+        return true;
+      }
       await this.audio.play();
       this.setStatus({ loading: false, speaking: true, paused: false, error: undefined });
       return true;
@@ -149,10 +197,15 @@ export class CloudSpeechService {
   }
 
   pause(): void {
+    this.pauseRequested = true;
     if (!this.audio.paused) this.audio.pause();
+    else if (this.status.loading || this.activeRequest) {
+      this.setStatus({ speaking: false, paused: true });
+    }
   }
 
   async resume(): Promise<boolean> {
+    this.pauseRequested = false;
     if (!this.audio.src || !this.audio.paused || this.audio.ended) return false;
     try {
       await this.audio.play();
@@ -163,8 +216,16 @@ export class CloudSpeechService {
     }
   }
 
+  /** Keep the browser media element in sync with the app's loudness toggle. */
+  setVolume(volume: number): void {
+    this.volume = Math.max(0, Math.min(1, volume));
+    this.audio.volume = this.volume;
+  }
+
   cancel(): void {
     this.requestGeneration += 1;
+    this.pauseRequested = false;
+    this.abortPendingFetch();
     this.audio.pause();
     this.audio.removeAttribute("src");
     this.audio.load();
@@ -200,13 +261,16 @@ export class CloudSpeechService {
     const key = this.clipKey(request);
     const existing = this.clips.get(key);
     if (existing) return existing;
-    const promise = this.fetchClip(request, fetchImpl)
+    let promise: Promise<string>;
+    promise = this.fetchClip(request, fetchImpl)
       .then((url) => {
         this.rememberClip(key, url);
         return url;
       })
       .catch((error) => {
-        this.clips.delete(key);
+        // A replacement request may already have installed a newer Promise
+        // under the same key. Do not let the stale rejection delete it.
+        if (this.clips.get(key) === promise) this.clips.delete(key);
         throw error;
       });
     this.clips.set(key, promise);
@@ -214,34 +278,54 @@ export class CloudSpeechService {
   }
 
   private async fetchClip(request: CloudSpeechRequest, fetchImpl: typeof fetch): Promise<string> {
+    const key = this.clipKey(request);
+    const fetchController = new AbortController();
+    this.activeFetchController = fetchController;
+    this.activeClipKey = key;
+    const fetchSignal = combineAbortSignals(fetchController.signal, 25_000);
     const fixed = this.isFixedRoutine(request) ? this.fixedAsset(request) : undefined;
-    const response = fixed
-      ? await fetchImpl(fixed.path, { headers: { accept: "audio/mpeg" }, signal: AbortSignal.timeout(25_000) })
-      : await fetchImpl("/api/speech/synthesize", {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "audio/mpeg" },
-          body: JSON.stringify(request),
-          signal: AbortSignal.timeout(25_000)
-        });
-    if (!response.ok) {
-      let message = "AI 语音暂时不可用，请使用设备语音。";
-      try {
-        const payload = await response.json() as { error?: { message?: string } };
-        if (payload.error?.message) message = payload.error.message;
-      } catch {
-        // Audio/static responses do not necessarily contain JSON errors.
+    try {
+      const response = fixed
+        ? await fetchImpl(fixed.path, { headers: { accept: "audio/mpeg" }, signal: fetchSignal })
+        : await fetchImpl("/api/speech/synthesize", {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "audio/mpeg" },
+            body: JSON.stringify(request),
+            signal: fetchSignal
+          });
+      if (!response.ok) {
+        let message = "AI 语音暂时不可用，请使用设备语音。";
+        try {
+          const payload = await response.json() as { error?: { message?: string } };
+          if (payload.error?.message) message = payload.error.message;
+        } catch {
+          // Audio/static responses do not necessarily contain JSON errors.
+        }
+        throw new Error(message);
       }
-      throw new Error(message);
+      const declared = Number(response.headers.get("content-length") || 0);
+      if (declared > 4 * 1024 * 1024) throw new Error("AI 语音文件超过安全大小限制。");
+      const blob = await response.blob();
+      if (fetchController.signal.aborted || this.disposed) throw new Error("Speech service disposed");
+      if (!blob.size || blob.size > 4 * 1024 * 1024 || !/^audio\//i.test(blob.type)) {
+        throw new Error("AI 语音文件格式异常。");
+      }
+      const url = this.urlApi.createObjectURL(blob);
+      this.objectUrls.add(url);
+      return url;
+    } finally {
+      if (this.activeFetchController === fetchController) this.activeFetchController = undefined;
+      if (this.activeFetchController === undefined && this.activeClipKey === key) this.activeClipKey = undefined;
     }
-    const declared = Number(response.headers.get("content-length") || 0);
-    if (declared > 4 * 1024 * 1024) throw new Error("AI 语音文件超过安全大小限制。");
-    const blob = await response.blob();
-    if (!blob.size || blob.size > 4 * 1024 * 1024 || !/^audio\//i.test(blob.type)) {
-      throw new Error("AI 语音文件格式异常。");
-    }
-    const url = this.urlApi.createObjectURL(blob);
-    this.objectUrls.add(url);
-    return url;
+  }
+
+  private abortPendingFetch(): void {
+    const controller = this.activeFetchController;
+    const key = this.activeClipKey;
+    if (key) this.clips.delete(key);
+    this.activeClipKey = undefined;
+    this.activeFetchController = undefined;
+    controller?.abort(new Error("Speech request cancelled"));
   }
 
   private rememberClip(key: string, url: string): void {

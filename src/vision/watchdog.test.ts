@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { VisionWatchdog } from "./watchdog";
+import { VISION_INIT_TIMEOUT_MS, VisionWatchdog } from "./watchdog";
 
 describe("VisionWatchdog", () => {
   beforeEach(() => vi.useFakeTimers());
@@ -18,6 +18,16 @@ describe("VisionWatchdog", () => {
 
     watchdog.armInit(15_000);
     vi.advanceTimersByTime(15_000);
+    expect(onTimeout).toHaveBeenCalledWith("init");
+  });
+
+  it("allows a slow mobile cold start before using the default timeout", () => {
+    const onTimeout = vi.fn();
+    const watchdog = new VisionWatchdog(onTimeout);
+    watchdog.armInit();
+    vi.advanceTimersByTime(VISION_INIT_TIMEOUT_MS - 1);
+    expect(onTimeout).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
     expect(onTimeout).toHaveBeenCalledWith("init");
   });
 

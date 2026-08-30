@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { RoutineSpec } from "./types";
-import { isRoutineApproved, naturalGlowRoutine, validateRoutine } from "./routine";
+import { curatedRoutines, isRoutineApproved, naturalGlowRoutine, validateRoutine } from "./routine";
 
 function cloneRoutine(): RoutineSpec {
   return structuredClone(naturalGlowRoutine);
@@ -13,6 +13,34 @@ describe("routine validation", () => {
     expect(naturalGlowRoutine.steps.map((step) => step.order)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(naturalGlowRoutine.steps[0].expertReview).not.toBe(naturalGlowRoutine.expertReview);
     expect(naturalGlowRoutine.steps[0].expertReview).not.toBe(naturalGlowRoutine.steps[1].expertReview);
+  });
+
+  it("offers three valid curated looks without inventing new tutorial capabilities", () => {
+    expect(curatedRoutines).toHaveLength(3);
+    expect(new Set(curatedRoutines.map((routine) => routine.id)).size).toBe(3);
+    for (const routine of curatedRoutines) {
+      expect(validateRoutine(routine)).toEqual([]);
+      expect(routine.steps).toHaveLength(6);
+      expect(routine.steps.flatMap((step) => step.capabilityIds).every((capability) => [
+        "caption.show",
+        "tts.speak",
+        "face.targetZones",
+        "hand.zoneObservation",
+        "gesture.next",
+        "session.userConfirm"
+      ].includes(capability))).toBe(true);
+    }
+  });
+
+  it("keeps visual motion cues short and aligned with their target-zone type", () => {
+    const brow = naturalGlowRoutine.steps.find((step) => step.id === "brow")!;
+    const blush = naturalGlowRoutine.steps.find((step) => step.id === "blush")!;
+    const lip = naturalGlowRoutine.steps.find((step) => step.id === "lip")!;
+
+    expect(brow.actionCues).toHaveLength(3);
+    expect(brow.targetZones.every((zone) => zone.visualCue === "brow_sweep")).toBe(true);
+    expect(blush.targetZones.every((zone) => zone.visualCue === "blush_blend")).toBe(true);
+    expect(lip.targetZones.every((zone) => zone.visualCue === "lip_center_out")).toBe(true);
   });
 
   it("reports missing steps, duplicate IDs, discontinuous order, unsafe skip policy, and missing safety notes", () => {
@@ -31,6 +59,16 @@ describe("routine validation", () => {
     expect(errors.some((error) => error.includes("ID"))).toBe(true);
     expect(errors.some((error) => error.includes("跳过"))).toBe(true);
     expect(errors.some((error) => error.includes("安全"))).toBe(true);
+  });
+
+  it("rejects overly long action sequences and a visual cue on the wrong zone kind", () => {
+    const routine = cloneRoutine();
+    routine.steps[2].actionCues = ["一", "二", "三", "四"];
+    routine.steps[2].targetZones[0].visualCue = "blush_blend";
+
+    const errors = validateRoutine(routine);
+    expect(errors.some((error) => error.includes("动作提示必须"))).toBe(true);
+    expect(errors.some((error) => error.includes("区域类型不匹配"))).toBe(true);
   });
 });
 

@@ -3,15 +3,22 @@ import type {
   PerfMetrics,
   QualityLevel,
   VisionFrameResult,
+  VisionLoadProgress,
   VisionWorkerToMain,
   WorkerErrorCode
 } from "../domain/types";
 import { VisionWatchdog } from "./watchdog";
 
+// Hand is loaded lazily after Face is already usable. This is an idle timeout:
+// every Hand download/initialization progress event renews it. A timeout must
+// only disable the optional Hand path, never restart the working Face path.
+export const HAND_INIT_IDLE_TIMEOUT_MS = 45_000;
+
 export interface VisionClientCallbacks {
   onReady(component: "face" | "hand", delegate: "GPU" | "CPU"): void;
   onResult(result: VisionFrameResult): void;
   onMetrics(metrics: PerfMetrics): void;
+  onLoadProgress?(progress: VisionLoadProgress): void;
   onError(code: WorkerErrorCode, recoverable: boolean, message: string): void;
 }
 
@@ -37,6 +44,7 @@ export class VisionWorkerClient {
   private sessionId = "";
   private seq = 0;
   private inFlight = false;
+  private faceReady = false;
   private handInitializationPending = false;
   private handReady = false;
   private handsRequested = false;
@@ -60,10 +68,10 @@ export class VisionWorkerClient {
       this.handReady = false;
       this.handsRequested = false;
       this.callbacks.onError(
-        "INTERNAL_STATE_ERROR",
+        kind === "init" ? "FACE_MODEL_INIT_TIMEOUT" : "INTERNAL_STATE_ERROR",
         false,
         kind === "init"
-          ? "视觉模型初始化超过 15 秒"
+          ? "本地分析连续 75 秒没有进展"
           : "单帧视觉分析超过 2 秒"
       );
     });
@@ -77,6 +85,7 @@ export class VisionWorkerClient {
     this.faceRoundTrips = [];
     this.handRoundTrips = [];
     this.inFlight = false;
+    this.faceReady = false;
     this.handInitializationPending = false;
     this.handReady = false;
     this.handsRequested = false;
@@ -86,9 +95,14 @@ export class VisionWorkerClient {
     this.worker = worker;
     worker.onmessage = this.handleMessage;
     worker.onerror = (event) => {
+      // A terminated/replaced Worker can still deliver one queued error event
+      // in some browsers. Ignore it once this client has moved to another
+      // session so an old failure cannot downgrade a fresh camera session.
+      if (this.disposed || this.worker !== worker || this.sessionId !== sessionId) return;
       this.watchdog.markReady();
       this.watchdog.markResult();
       this.inFlight = false;
+      this.faceReady = false;
       this.clearHandInitializationTimeout();
       this.handInitializationPending = false;
       this.handReady = false;
@@ -163,6 +177,7 @@ export class VisionWorkerClient {
     if (!this.worker) {
       this.disposed = true;
       this.inFlight = false;
+      this.faceReady = false;
       this.handInitializationPending = false;
       this.handReady = false;
       this.handsRequested = false;
@@ -181,6 +196,7 @@ export class VisionWorkerClient {
     this.worker = undefined;
     this.disposed = true;
     this.inFlight = false;
+    this.faceReady = false;
     this.handInitializationPending = false;
     this.handReady = false;
     this.handsRequested = false;
@@ -195,13 +211,21 @@ export class VisionWorkerClient {
     if (message.sessionId !== this.sessionId || this.disposed) return;
     switch (message.type) {
       case "READY":
-        if (message.component === "face") this.watchdog.markReady();
-        if (message.component === "hand") {
-          this.clearHandInitializationTimeout();
-          this.handReady = true;
-          this.handInitializationPending = false;
+        if (message.component === "face") {
+          this.faceReady = true;
+          this.watchdog.markReady();
+          this.callbacks.onReady(message.component, message.delegate);
         }
-        this.callbacks.onReady(message.component, message.delegate);
+        if (message.component === "hand") {
+          const acceptHandReady = this.handInitializationPending && this.handsRequested;
+          this.clearHandInitializationTimeout();
+          // A late READY can arrive after the idle timeout or after the user
+          // disabled Hands while Worker initialization was serialized. Do not
+          // silently re-enable a capability that is no longer requested.
+          this.handReady = acceptHandReady;
+          this.handInitializationPending = false;
+          if (acceptHandReady) this.callbacks.onReady(message.component, message.delegate);
+        }
         break;
       case "VISION_RESULT":
         this.watchdog.markResult();
@@ -229,6 +253,28 @@ export class VisionWorkerClient {
         this.skipped = 0;
         this.faceRoundTrips = [];
         this.handRoundTrips = [];
+        break;
+      case "LOAD_PROGRESS":
+        // Face and Hand have independent lifecycles. Hand is loaded lazily
+        // after Face is ready, so Hand progress must never re-arm the Face
+        // initialization watchdog.
+        if (message.progress.resource === "hand") {
+          if (this.handInitializationPending) this.armHandInitializationTimeout();
+        } else if (!this.faceReady) {
+          // Treat Face/runtime loading as an idle watchdog, not a total-duration
+          // limit. A slow DERP/mobile link may take minutes while progressing.
+          this.watchdog.armInit();
+        }
+        this.callbacks.onLoadProgress?.(message.progress);
+        break;
+      case "HAND_DISABLED":
+        // This acknowledgement may belong to an earlier off-toggle while the
+        // user has already turned Hands back on. Ignore that stale ack. Also
+        // keep handReady: disabling inference does not unload a ready model.
+        if (!this.handsRequested) {
+          this.clearHandInitializationTimeout();
+          this.handInitializationPending = false;
+        }
         break;
       case "ERROR":
         if (message.code === "HAND_MODEL_INIT_FAILED") {
@@ -270,12 +316,15 @@ export class VisionWorkerClient {
       this.handInitializationPending = false;
       this.handReady = false;
       this.handsRequested = false;
+      // The Worker serializes operations, so this disable is queued safely
+      // behind an initialization that may still finish after the client timeout.
+      this.post({ type: "ENABLE_HANDS", sessionId: this.sessionId, enabled: false });
       this.callbacks.onError(
-        "INTERNAL_STATE_ERROR",
-        false,
-        "手部模型初始化超时，实时分析需要重新启动"
+        "HAND_MODEL_INIT_FAILED",
+        true,
+        "手部模型连续 45 秒没有下载或初始化进展，已关闭手部提示"
       );
-    }, 15_000);
+    }, HAND_INIT_IDLE_TIMEOUT_MS);
   }
 
   private clearHandInitializationTimeout(): void {

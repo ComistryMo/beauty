@@ -61,7 +61,7 @@ describe("SpeechService", () => {
     installSpeech();
   });
 
-  it("uses only a local Simplified Chinese voice", () => {
+  it("uses a local Simplified Chinese voice before other locales", () => {
     const localChinese = voice("zh-CN", true);
     const synthesis = installSpeech([
       voice("zh-CN", false),
@@ -88,8 +88,8 @@ describe("SpeechService", () => {
     });
   });
 
-  it("falls back to captions when no local Simplified Chinese voice exists", () => {
-    const synthesis = installSpeech([voice("zh-CN", false), voice("zh-TW", true), voice("en-US", true)]);
+  it("falls back to captions when no local Chinese voice exists", () => {
+    const synthesis = installSpeech([voice("zh-CN", false), voice("zh-TW", false), voice("en-US", true)]);
     const statuses: SpeechStatus[] = [];
     const service = new SpeechService((status) => statuses.push(status));
 
@@ -98,6 +98,32 @@ describe("SpeechService", () => {
     expect(synthesis.speak).not.toHaveBeenCalled();
     expect(synthesis.cancel).toHaveBeenCalledTimes(1);
     expect(statuses.at(-1)).toMatchObject({ supported: true, localChineseVoice: false });
+  });
+
+  it("accepts an iOS Chinese voice when Safari omits localService", () => {
+    const safariVoice = {
+      ...voice("zh-CN", true, "iOS 系统中文"),
+      localService: undefined
+    } as unknown as SpeechSynthesisVoice;
+    installSpeech([safariVoice]);
+    const service = new SpeechService();
+
+    expect(service.hasLocalChineseVoice).toBe(true);
+    expect(service.speak("可以开始了", 1)).toBe(true);
+  });
+
+  it("accepts a local Traditional Chinese voice when Simplified Chinese is unavailable", () => {
+    const synthesis = installSpeech([
+      voice("zh-TW", true, "iOS 繁體中文"),
+      voice("en-US", true, "English")
+    ]);
+    const service = new SpeechService();
+
+    expect(service.hasLocalChineseVoice).toBe(true);
+    expect(service.selectedVoiceURI).toBe("iOS 繁體中文");
+    expect(service.speak("可以開始了", 1)).toBe(true);
+    const utterance = synthesis.speak.mock.calls[0][0] as unknown as FakeUtterance;
+    expect(utterance.lang).toBe("zh-TW");
   });
 
   it("refreshes voices on voiceschanged and detaches the listener on dispose", () => {
@@ -116,7 +142,7 @@ describe("SpeechService", () => {
     expect(synthesis.getVoices).toHaveBeenCalledTimes(readsBeforeDispose);
   });
 
-  it("lists and switches only between local Simplified Chinese voices", () => {
+  it("lists and switches only between local Chinese voices", () => {
     const first = voice("zh-CN", true, "本地女声一");
     const second = voice("zh-Hans", true, "本地女声二");
     installSpeech([first, voice("zh-CN", false, "联网音色"), second, voice("en-US", true, "English")]);
@@ -143,6 +169,30 @@ describe("SpeechService", () => {
     expect(synthesis.speak).toHaveBeenCalledTimes(2);
     const replay = synthesis.speak.mock.calls[1][0] as unknown as FakeUtterance;
     expect(replay).toMatchObject({ text: "慢速说明", rate: 1.25 });
+  });
+
+  it("stops an utterance before switching the active device voice", () => {
+    const first = voice("zh-CN", true, "系统音色一");
+    const second = voice("zh-CN", true, "系统音色二");
+    const synthesis = installSpeech([first, second]);
+    const service = new SpeechService();
+    service.speak("正在说明", 1);
+
+    expect(service.selectVoice(second.voiceURI)).toBe(true);
+    expect(synthesis.cancel).toHaveBeenCalledTimes(2); // speak + voice switch
+    expect(service.selectedVoiceURI).toBe(second.voiceURI);
+  });
+
+  it("ignores an old utterance callback after a rapid replacement", () => {
+    const synthesis = installSpeech([voice("zh-CN", true)]);
+    const statuses: SpeechStatus[] = [];
+    const service = new SpeechService((status) => statuses.push(status));
+    service.speak("第一句", 1);
+    const first = synthesis.speak.mock.calls[0][0] as unknown as FakeUtterance;
+    service.speak("第二句", 1);
+    synthesis.speaking = true;
+    first.onend?.();
+    expect(statuses.at(-1)?.speaking).toBe(true);
   });
 
   it("pauses and resumes only when the browser reports the matching state", () => {

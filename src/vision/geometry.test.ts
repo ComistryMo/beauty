@@ -10,6 +10,8 @@ import {
   hitTestZone,
   interactionPointForStep,
   mapPointToStage,
+  orderBrowPointsOutward,
+  outwardDirectionForSide,
   packLandmarks,
   pointInPolygon,
   unpackLandmarks
@@ -20,6 +22,27 @@ function faceMesh(): Point3D[] {
 }
 
 describe("landmark geometry", () => {
+  it("uses anatomical sides for mirrored outward motion regardless of stage position", () => {
+    expect(outwardDirectionForSide("user_left")).toBe(-1);
+    expect(outwardDirectionForSide("user_right")).toBe(1);
+    expect(outwardDirectionForSide("center")).toBeUndefined();
+
+    const faceShiftedRight = [
+      { x: 820, y: 100 },
+      { x: 760, y: 102 },
+      { x: 700, y: 108 }
+    ];
+    expect(orderBrowPointsOutward(faceShiftedRight, "user_left").map((point) => point.x)).toEqual([820, 760, 700]);
+
+    const faceShiftedLeft = [
+      { x: 120, y: 105 },
+      { x: 180, y: 102 },
+      { x: 240, y: 100 }
+    ];
+    expect(orderBrowPointsOutward(faceShiftedLeft, "user_right").map((point) => point.x)).toEqual([120, 180, 240]);
+    expect(orderBrowPointsOutward([...faceShiftedLeft].reverse(), "user_right").map((point) => point.x)).toEqual([120, 180, 240]);
+  });
+
   it("packs, unpacks, and bounds landmark points", () => {
     const points = [
       { x: 0.1, y: 0.2, z: -0.01 },
@@ -70,8 +93,8 @@ describe("landmark geometry", () => {
     const anatomicalLeft = zones.find((zone) => zone.id === "brow-user-left");
     const anatomicalRight = zones.find((zone) => zone.id === "brow-user-right");
 
-    expect(anatomicalLeft).toMatchObject({ side: "user_left", kind: "polyline" });
-    expect(anatomicalRight).toMatchObject({ side: "user_right", kind: "polyline" });
+    expect(anatomicalLeft).toMatchObject({ side: "user_left", kind: "polyline", visualCue: "brow_sweep" });
+    expect(anatomicalRight).toMatchObject({ side: "user_right", kind: "polyline", visualCue: "brow_sweep" });
     if (anatomicalLeft?.kind !== "polyline" || anatomicalRight?.kind !== "polyline") {
       throw new Error("Expected eyebrow polylines");
     }
@@ -100,12 +123,14 @@ describe("landmark geometry", () => {
       id: "cheek-user-left",
       label: blushStep.targetZones[0].label,
       side: "user_left",
+      visualCue: "blush_blend",
       center: { x: 0.74, y: 0.58, z: 0 }
     });
     expect(zones[1]).toMatchObject({
       id: "cheek-user-right",
       label: blushStep.targetZones[1].label,
       side: "user_right",
+      visualCue: "blush_blend",
       center: { x: 0.26, y: 0.58, z: 0 }
     });
   });

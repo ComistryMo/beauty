@@ -1,6 +1,6 @@
 import type { RoutineSpec, TutorialCapabilityId } from "./types";
 
-export type InspirationPlatform = "xiaohongshu" | "rednote";
+export type InspirationPlatform = "xiaohongshu";
 
 export interface InspirationLinkCheck {
   valid: boolean;
@@ -15,10 +15,11 @@ export interface MakeupSignal {
 }
 
 export interface InspirationTopic {
-  id: "prep" | "base" | "brow" | "eye" | "blush" | "lip";
+  id: "prep" | "base" | "brow" | "eye" | "complexion" | "blush" | "lip";
   label: string;
   evidence: string;
   confidence: number;
+  evidenceIds?: string[];
 }
 
 export interface InspirationAnalysis {
@@ -29,6 +30,8 @@ export interface InspirationAnalysis {
     canonicalUrl: string;
     extractedAt: string;
     methods: Array<"public_text" | "ocr" | "user_text" | "llm">;
+    pageStatus?: "read" | "unavailable";
+    pageMessage?: string;
   };
   topics: InspirationTopic[];
   ocr: Array<{
@@ -67,12 +70,234 @@ export interface InspirationAnalysis {
     uncertaintyNotes: string[];
   };
   warnings: string[];
+  processing?: {
+    durationMs: number;
+    screenshotCount: number;
+    ocrSuccessCount: number;
+    remoteImageCount: number;
+  };
 }
 
 export interface InspirationScreenshot {
   name: string;
   type: "image/png" | "image/jpeg" | "image/webp";
   dataBase64: string;
+}
+
+const INSPIRATION_TOPIC_IDS: readonly InspirationTopic["id"][] = [
+  "prep",
+  "base",
+  "brow",
+  "eye",
+  "complexion",
+  "blush",
+  "lip"
+];
+const INSPIRATION_METHODS: readonly InspirationAnalysis["source"]["methods"][number][] = [
+  "public_text",
+  "ocr",
+  "user_text",
+  "llm"
+];
+const INSPIRATION_CAPABILITIES: readonly TutorialCapabilityId[] = [
+  "caption.show",
+  "tts.speak",
+  "face.targetZones",
+  "hand.zoneObservation",
+  "gesture.next",
+  "session.userConfirm"
+];
+const INSPIRATION_SLOTS = ["prep", "base", "brow", "blush", "lip"] as const;
+
+function boundedString(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text ? text.slice(0, max) : undefined;
+}
+
+function isOneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
+  return typeof value === "string" && values.includes(value as T);
+}
+
+/**
+ * Validate the JSON boundary between the same-origin import service and the
+ * React app. The server already validates source/LLM data, but a browser can
+ * still receive a proxy error page, a stale service-worker response, or a
+ * malformed test/deployment payload. Returning a bounded copy keeps any such
+ * response from crashing `compileInspirationRoutine` or rendering unbounded
+ * user-controlled text.
+ */
+export function validateInspirationAnalysis(value: unknown): InspirationAnalysis {
+  if (!value || typeof value !== "object") throw new Error("灵感导入服务返回格式异常，请重试。");
+  const raw = value as Record<string, unknown>;
+  if (raw.schemaVersion !== "1.0") throw new Error("灵感导入服务版本不兼容，请刷新页面后重试。");
+
+  const sourceRaw = raw.source;
+  if (!sourceRaw || typeof sourceRaw !== "object") throw new Error("灵感导入结果缺少来源信息。");
+  const source = sourceRaw as Record<string, unknown>;
+  const sourceTitle = boundedString(source.title, 100);
+  const canonicalUrl = boundedString(source.canonicalUrl, 2_048);
+  const extractedAt = boundedString(source.extractedAt, 80);
+  if (
+    source.platform !== "xiaohongshu" ||
+    !sourceTitle ||
+    !canonicalUrl ||
+    !extractedAt ||
+    !Array.isArray(source.methods) ||
+    source.methods.length > INSPIRATION_METHODS.length ||
+    source.methods.some((method) => !isOneOf(method, INSPIRATION_METHODS))
+  ) {
+    throw new Error("灵感导入结果的来源信息无效，请重试。");
+  }
+  // The canonical URL is displayed and later copied into the routine source;
+  // never accept javascript/data/blob URLs at this client boundary.
+  if (!/^https?:\/\//i.test(canonicalUrl) && !/^urn:wujie:inspiration:[a-z0-9]+$/i.test(canonicalUrl)) {
+    throw new Error("灵感导入结果包含不安全的来源链接。");
+  }
+
+  if (!Array.isArray(raw.topics) || raw.topics.length > INSPIRATION_TOPIC_IDS.length) {
+    throw new Error("灵感导入结果缺少可识别的妆容模块。");
+  }
+  const seenTopics = new Set<string>();
+  const topics: InspirationTopic[] = [];
+  for (const topicRaw of raw.topics) {
+    if (!topicRaw || typeof topicRaw !== "object") throw new Error("灵感导入结果的模块格式无效。");
+    const topic = topicRaw as Record<string, unknown>;
+    if (!isOneOf(topic.id, INSPIRATION_TOPIC_IDS) || seenTopics.has(topic.id)) {
+      throw new Error("灵感导入结果包含未知或重复模块。");
+    }
+    const label = boundedString(topic.label, 40);
+    const evidence = boundedString(topic.evidence, 240);
+    const confidence = Number(topic.confidence);
+    if (!label || !evidence || !Number.isFinite(confidence)) {
+      throw new Error("灵感导入结果的证据格式无效。");
+    }
+    const evidenceIds = Array.isArray(topic.evidenceIds)
+      ? topic.evidenceIds.filter((id): id is string => typeof id === "string").map((id) => id.slice(0, 40)).slice(0, 8)
+      : undefined;
+    topics.push({ id: topic.id, label, evidence, confidence: Math.max(0, Math.min(1, confidence)), evidenceIds });
+    seenTopics.add(topic.id);
+  }
+  if (!topics.length) throw new Error("没有识别到足够的妆容步骤证据。");
+
+  if (!Array.isArray(raw.ocr) || raw.ocr.length > 3) throw new Error("灵感导入结果的 OCR 信息过多。");
+  const ocr: InspirationAnalysis["ocr"] = raw.ocr.map((itemRaw) => {
+    if (!itemRaw || typeof itemRaw !== "object") throw new Error("灵感导入结果的 OCR 格式无效。");
+    const item = itemRaw as Record<string, unknown>;
+    const label = boundedString(item.label, 80);
+    const excerpt = typeof item.excerpt === "string" ? item.excerpt.slice(0, 240) : "";
+    const confidence = Number(item.confidence);
+    if (!label || !isOneOf(item.origin, ["linked_image", "user_screenshot"] as const) || !Number.isFinite(confidence)) {
+      throw new Error("灵感导入结果的 OCR 信息无效。");
+    }
+    return { label, origin: item.origin, confidence: Math.max(0, Math.min(100, Math.round(confidence))), excerpt };
+  });
+
+  let llm: InspirationAnalysis["llm"];
+  if (raw.llm !== undefined) {
+    if (!raw.llm || typeof raw.llm !== "object") throw new Error("灵感导入结果的智能分析信息无效。");
+    const item = raw.llm as Record<string, unknown>;
+    if (typeof item.requested !== "boolean" || typeof item.used !== "boolean") {
+      throw new Error("灵感导入结果的智能分析状态无效。");
+    }
+    const usageRaw = item.usage;
+    const usage = usageRaw && typeof usageRaw === "object"
+      ? {
+          inputTokens: Math.max(0, Number((usageRaw as Record<string, unknown>).inputTokens) || 0),
+          outputTokens: Math.max(0, Number((usageRaw as Record<string, unknown>).outputTokens) || 0),
+          totalTokens: Math.max(0, Number((usageRaw as Record<string, unknown>).totalTokens) || 0)
+        }
+      : undefined;
+    llm = {
+      requested: item.requested,
+      used: item.used,
+      cacheHit: item.cacheHit === true,
+      sharedRequest: item.sharedRequest === true,
+      provider: item.provider === "MiniMax" ? "MiniMax" : undefined,
+      model: boundedString(item.model, 80),
+      reasoning: item.reasoning === "none" ? "none" : undefined,
+      imageIncluded: item.imageIncluded === true,
+      usage,
+      fallbackReason: boundedString(item.fallbackReason, 240)
+    };
+  }
+
+  let llmPlan: InspirationAnalysis["llmPlan"];
+  if (raw.llmPlan !== undefined) {
+    if (!raw.llmPlan || typeof raw.llmPlan !== "object") throw new Error("灵感导入结果的教程草稿无效。");
+    const planRaw = raw.llmPlan as Record<string, unknown>;
+    const title = boundedString(planRaw.title, 48);
+    const summary = boundedString(planRaw.summary, 160);
+    if (!title || !summary || !Array.isArray(planRaw.modules) || planRaw.modules.length !== INSPIRATION_SLOTS.length) {
+      throw new Error("灵感导入结果的教程步骤不完整。");
+    }
+    const seenSlots = new Set<string>();
+    const modules = planRaw.modules.map((moduleRaw) => {
+      if (!moduleRaw || typeof moduleRaw !== "object") throw new Error("灵感导入结果的教程步骤格式无效。");
+      const module = moduleRaw as Record<string, unknown>;
+      if (!isOneOf(module.slot, INSPIRATION_SLOTS) || seenSlots.has(module.slot) || typeof module.include !== "boolean") {
+        throw new Error("灵感导入结果包含未知或重复教程步骤。");
+      }
+      const fields = {
+        title: boundedString(module.title, 32),
+        instruction: boundedString(module.instruction, 220),
+        caption: boundedString(module.caption, 160),
+        ttsText: boundedString(module.ttsText, 240),
+        coachMessage: boundedString(module.coachMessage, 100)
+      };
+      if (Object.values(fields).some((field) => !field)) throw new Error("灵感导入结果的教程文字不完整。");
+      const title = fields.title as string;
+      const instruction = fields.instruction as string;
+      const caption = fields.caption as string;
+      const ttsText = fields.ttsText as string;
+      const coachMessage = fields.coachMessage as string;
+      const evidenceIds = Array.isArray(module.evidenceIds)
+        ? module.evidenceIds.filter((id): id is string => typeof id === "string").map((id) => id.slice(0, 40)).slice(0, 8)
+        : [];
+      const capabilityIds = Array.isArray(module.capabilityIds)
+        ? module.capabilityIds.filter((id): id is TutorialCapabilityId => isOneOf(id, INSPIRATION_CAPABILITIES)).slice(0, INSPIRATION_CAPABILITIES.length)
+        : [];
+      seenSlots.add(module.slot);
+      return { slot: module.slot, include: module.include, title, instruction, caption, ttsText, coachMessage, evidenceIds, capabilityIds };
+    });
+    if (seenSlots.size !== INSPIRATION_SLOTS.length) throw new Error("灵感导入结果缺少教程步骤。");
+    const notes = (value: unknown) => Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 120)).filter(Boolean).slice(0, 5)
+      : [];
+    llmPlan = { title, summary, modules, safetyNotes: notes(planRaw.safetyNotes), uncertaintyNotes: notes(planRaw.uncertaintyNotes) };
+  }
+
+  const warnings = Array.isArray(raw.warnings)
+    ? raw.warnings.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 240)).filter(Boolean).slice(0, 20)
+    : [];
+  const processingRaw = raw.processing;
+  const processing = processingRaw && typeof processingRaw === "object"
+    ? {
+        durationMs: Math.max(0, Number((processingRaw as Record<string, unknown>).durationMs) || 0),
+        screenshotCount: Math.max(0, Math.min(3, Number((processingRaw as Record<string, unknown>).screenshotCount) || 0)),
+        ocrSuccessCount: Math.max(0, Math.min(3, Number((processingRaw as Record<string, unknown>).ocrSuccessCount) || 0)),
+        remoteImageCount: Math.max(0, Math.min(2, Number((processingRaw as Record<string, unknown>).remoteImageCount) || 0))
+      }
+    : undefined;
+
+  return {
+    schemaVersion: "1.0",
+    source: {
+      platform: "xiaohongshu",
+      title: sourceTitle,
+      canonicalUrl,
+      extractedAt,
+      methods: [...new Set(source.methods)] as InspirationAnalysis["source"]["methods"],
+      pageStatus: source.pageStatus === "unavailable" ? "unavailable" : "read",
+      pageMessage: boundedString(source.pageMessage, 240)
+    },
+    topics,
+    ocr,
+    llm,
+    llmPlan,
+    warnings,
+    processing
+  };
 }
 
 const MAX_SCREENSHOT_SOURCE_BYTES = 6 * 1024 * 1024;
@@ -100,14 +325,81 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-async function canvasBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+async function canvasBlob(canvas: HTMLCanvasElement, quality = 0.88): Promise<Blob> {
   return await new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("截图压缩失败。")), "image/jpeg", 0.88);
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("截图压缩失败。")), "image/jpeg", quality);
   });
 }
 
+interface ScreenshotDrawable {
+  width: number;
+  height: number;
+  draw(context: CanvasRenderingContext2D, width: number, height: number): void;
+  dispose(): void;
+}
+
+/**
+ * Safari/iOS versions without createImageBitmap can still decode a Blob via
+ * an HTMLImageElement. Keep this fallback entirely in memory and revoke its
+ * temporary object URL as soon as the canvas copy is complete.
+ */
+async function loadScreenshotDrawable(file: File, signal?: AbortSignal): Promise<ScreenshotDrawable | undefined> {
+  if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file);
+      if (signal?.aborted) {
+        bitmap.close();
+        throw new Error("已取消本次导入；没有保存已上传的截图。");
+      }
+      return {
+        width: bitmap.width,
+        height: bitmap.height,
+        draw: (context, width, height) => context.drawImage(bitmap, 0, 0, width, height),
+        dispose: () => bitmap.close()
+      };
+    } catch {
+      if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+      // Fall through to the HTMLImageElement path. Some WebKit builds expose
+      // createImageBitmap but reject specific WebP/JPEG encodings.
+    }
+  }
+
+  if (typeof Image === "undefined" || typeof URL.createObjectURL !== "function") return undefined;
+  const objectUrl = URL.createObjectURL(file);
+  const image = new Image();
+  image.decoding = "async";
+  try {
+    if (typeof image.decode === "function") {
+      image.src = objectUrl;
+      await image.decode();
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error("image decode failed"));
+        image.src = objectUrl;
+      });
+    }
+    if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    const width = image.naturalWidth || image.width;
+    const height = image.naturalHeight || image.height;
+    if (!width || !height) throw new Error("image dimensions unavailable");
+    return {
+      width,
+      height,
+      draw: (context, targetWidth, targetHeight) => context.drawImage(image, 0, 0, targetWidth, targetHeight),
+      dispose: () => URL.revokeObjectURL(objectUrl)
+    };
+  } catch {
+    URL.revokeObjectURL(objectUrl);
+    if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    throw new Error("浏览器无法读取截图尺寸，请直接上传更小的 JPEG 图片。");
+  }
+}
+
 /** Downscale large phone photos before upload to reduce transfer and OCR time. */
-export async function prepareInspirationScreenshot(file: File): Promise<InspirationScreenshot> {
+export async function prepareInspirationScreenshot(file: File, signal?: AbortSignal): Promise<InspirationScreenshot> {
+  if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
   if (!(["image/png", "image/jpeg", "image/webp"] as string[]).includes(file.type)) {
     throw new Error("截图只支持 PNG、JPEG 或 WebP。");
   }
@@ -115,10 +407,11 @@ export async function prepareInspirationScreenshot(file: File): Promise<Inspirat
 
   let payload: Blob = file;
   let payloadType = file.type as InspirationScreenshot["type"];
-  if (typeof createImageBitmap === "function") {
-    const bitmap = await createImageBitmap(file);
+  const drawable = await loadScreenshotDrawable(file, signal);
+  if (drawable) {
     try {
-      const size = calculateScreenshotSize(bitmap.width, bitmap.height);
+      if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+      const size = calculateScreenshotSize(drawable.width, drawable.height);
       if (size.resized || file.size > MAX_SCREENSHOT_UPLOAD_BYTES) {
         const canvas = document.createElement("canvas");
         canvas.width = size.width;
@@ -127,26 +420,33 @@ export async function prepareInspirationScreenshot(file: File): Promise<Inspirat
         if (!context) throw new Error("浏览器无法处理截图。");
         context.fillStyle = "#ffffff";
         context.fillRect(0, 0, size.width, size.height);
-        context.drawImage(bitmap, 0, 0, size.width, size.height);
-        payload = await canvasBlob(canvas);
-        payloadType = "image/jpeg";
+        drawable.draw(context, size.width, size.height);
+        // Try a high-quality JPEG first, then progressively lower quality so
+        // a detailed phone photo has a chance to fit the 4MB upload budget.
+        for (const quality of [0.88, 0.72, 0.56]) {
+          if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+          payload = await canvasBlob(canvas, quality);
+          payloadType = "image/jpeg";
+          if (payload.size <= MAX_SCREENSHOT_UPLOAD_BYTES) break;
+        }
       }
     } finally {
-      bitmap.close();
+      drawable.dispose();
     }
   }
   if (payload.size > MAX_SCREENSHOT_UPLOAD_BYTES) {
     throw new Error(`${file.name} 处理后仍超过 4MB，请先裁剪后重试。`);
   }
+  if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
   const bytes = new Uint8Array(await payload.arrayBuffer());
   return { name: file.name, type: payloadType, dataBase64: encodeBase64(bytes) };
 }
 
 export const capabilityLabels: Record<TutorialCapabilityId, string> = {
   "caption.show": "持续字幕",
-  "tts.speak": "本地 TTS 朗读",
-  "face.targetZones": "Face Landmarker 目标区",
-  "hand.zoneObservation": "Hand Landmarker 区域观察",
+  "tts.speak": "语音朗读",
+  "face.targetZones": "眉、腮红或唇部位置提示",
+  "hand.zoneObservation": "手部进入提示区域的观察",
   "gesture.next": "张掌进入下一步",
   "session.userConfirm": "按钮/键盘人工确认"
 };
@@ -157,9 +457,7 @@ const supportedHosts: Record<string, InspirationPlatform> = {
   "xhslink.com": "xiaohongshu",
   "www.xhslink.com": "xiaohongshu",
   "xiaohongshu.com": "xiaohongshu",
-  "www.xiaohongshu.com": "xiaohongshu",
-  "rednote.com": "rednote",
-  "www.rednote.com": "rednote"
+  "www.xiaohongshu.com": "xiaohongshu"
 };
 
 const makeupSignals: Array<MakeupSignal & { keywords: string[] }> = [
@@ -193,7 +491,7 @@ export function checkInspirationLink(raw: string): InspirationLinkCheck {
   }
   const platform = supportedHosts[url.hostname.toLowerCase()];
   if (!platform) {
-    return { valid: false, message: "当前原型只识别小红书或 RedNote 的公开分享链接。" };
+    return { valid: false, message: "当前原型只识别小红书的公开分享链接。" };
   }
   url.hash = "";
   return {
@@ -214,13 +512,22 @@ export function extractMakeupSignals(text: string): MakeupSignal[] {
 }
 
 export async function requestInspirationImport(input: {
-  url: string;
+  url?: string;
   userText?: string;
   screenshots?: InspirationScreenshot[];
   useLlm?: boolean;
-}): Promise<InspirationAnalysis> {
+}, externalSignal?: AbortSignal): Promise<InspirationAnalysis> {
+  if (externalSignal?.aborted) {
+    throw new Error("已取消本次导入；没有保存已上传的截图。");
+  }
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 75_000);
+  const relayAbort = () => controller.abort(externalSignal?.reason);
+  externalSignal?.addEventListener("abort", relayAbort, { once: true });
+  const timeout = window.setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), 120_000);
+  const cleanup = () => {
+    window.clearTimeout(timeout);
+    externalSignal?.removeEventListener("abort", relayAbort);
+  };
   let response: Response;
   try {
     response = await fetch("/api/inspiration/import", {
@@ -230,20 +537,36 @@ export async function requestInspirationImport(input: {
       signal: controller.signal
     });
   } catch (error) {
-    if (controller.signal.aborted) throw new Error("导入处理超过 75 秒，已停止等待。请减少截图后重试。");
-    throw error;
-  } finally {
-    window.clearTimeout(timeout);
+    cleanup();
+    if (externalSignal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    if (controller.signal.aborted) throw new Error("导入处理超过 120 秒，已停止等待。请减少截图或关闭智能分析后重试。");
+    throw new Error(`无法连接灵感导入服务。请确认使用 npm run dev、npm run share:team 或部署了同源后端后重试。${error instanceof Error ? `（${error.message}）` : ""}`);
   }
-  const payload = await response.json() as {
+  let payload: {
     ok: boolean;
     analysis?: InspirationAnalysis;
     error?: { message?: string };
   };
+  try {
+    if (externalSignal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    payload = await response.json() as typeof payload;
+    if (externalSignal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+  } catch {
+    if (externalSignal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    if (controller.signal.aborted) throw new Error("导入处理超过 120 秒，已停止等待。请减少截图或关闭智能分析后重试。");
+    throw new Error(response.status === 404
+      ? "当前站点只有静态页面，没有运行灵感导入后端。请改用 npm run dev 或 npm run share:team。"
+      : `灵感导入服务返回了无法识别的响应（HTTP ${response.status}）。`);
+  } finally {
+    // Keep the timeout and external abort relay alive while response.json()
+    // consumes a potentially slow response body, then release both promptly.
+    cleanup();
+  }
+  if (externalSignal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
   if (!response.ok || !payload.ok || !payload.analysis) {
     throw new Error(payload.error?.message || "导入服务暂时不可用。");
   }
-  return payload.analysis;
+  return validateInspirationAnalysis(payload.analysis);
 }
 
 function stableId(value: string): string {
@@ -257,6 +580,20 @@ function stableId(value: string): string {
 
 function topicMap(analysis: InspirationAnalysis): Map<InspirationTopic["id"], InspirationTopic> {
   return new Map(analysis.topics.map((topic) => [topic.id, topic]));
+}
+
+/**
+ * Imported copy may only retain a motion cue when the source evidence supports
+ * that module. Target zones stay available as an optional generic aid, but a
+ * skipped/unsupported module must not inherit contradictory arrows or actions
+ * from the built-in template.
+ */
+function setMotionCueAvailability(step: RoutineSpec["steps"][number], enabled: boolean): void {
+  if (enabled) return;
+  step.actionCues = undefined;
+  step.targetZones.forEach((zone) => {
+    zone.visualCue = undefined;
+  });
 }
 
 /**
@@ -281,6 +618,7 @@ export function compileInspirationRoutine(analysis: InspirationAnalysis, base: R
   routine.requiredItems = [
     topics.has("prep") && "个人妆前/防晒产品",
     topics.has("base") && "个人底妆与定妆产品",
+    topics.has("complexion") && "个人修容或高光产品",
     (topics.has("brow") || topics.has("eye")) && "个人眉眼产品",
     topics.has("blush") && "个人腮红",
     topics.has("lip") && "个人唇部产品",
@@ -309,9 +647,11 @@ export function compileInspirationRoutine(analysis: InspirationAnalysis, base: R
   prepare.caption = prepare.instruction;
   prepare.ttsText = `第一步，${prepare.instruction}`;
 
-  baseStep.title = topics.has("base") ? "轻薄底妆与定妆" : "底妆（可跳过）";
-  baseStep.instruction = evidence("base")
-    ? "按来源的清透方向，少量多次从面中向外轻拍；需要定妆时按自己的肤感和产品说明操作。本步骤只提供文字，不判断肤色或妆效。"
+  baseStep.title = topics.has("complexion")
+    ? "底妆、修容与提亮提示"
+    : topics.has("base") ? "轻薄底妆与定妆" : "底妆（可跳过）";
+  baseStep.instruction = evidence("base") || evidence("complexion")
+    ? `按来源的清透方向，少量多次从面中向外轻拍；需要定妆时按自己的肤感和产品说明操作。${topics.has("complexion") ? "来源还提到了修容或提亮；请只按字幕和个人产品说明少量操作，当前视觉系统不检测修容、高光或卧蚕位置与质量。" : ""}本步骤只提供文字，不判断肤色或妆效。`
     : "来源没有足够的底妆证据。如果你不需要底妆，请直接跳过；需要时可少量多次轻拍完成。";
   baseStep.caption = baseStep.instruction;
   baseStep.ttsText = `第二步，${baseStep.instruction}`;
@@ -322,6 +662,7 @@ export function compileInspirationRoutine(analysis: InspirationAnalysis, base: R
     : "来源没有明确眉眼步骤，可直接跳过。若继续，系统只会给出眉部建议区域。";
   brow.caption = brow.instruction;
   brow.ttsText = `第三步，${brow.instruction}`;
+  setMotionCueAvailability(brow, topics.has("brow") || topics.has("eye"));
 
   blush.title = topics.has("blush") ? "来源风格腮红" : "腮红（可跳过）";
   blush.instruction = evidence("blush")
@@ -329,6 +670,7 @@ export function compileInspirationRoutine(analysis: InspirationAnalysis, base: R
     : "来源没有明确腮红证据，可直接跳过；若继续，请少量取用并按个人喜好调整。";
   blush.caption = blush.instruction;
   blush.ttsText = `第四步，${blush.instruction}`;
+  setMotionCueAvailability(blush, Boolean(evidence("blush")));
 
   lip.title = topics.has("lip") ? "来源风格唇妆" : "唇妆（可跳过）";
   lip.instruction = evidence("lip")
@@ -336,6 +678,7 @@ export function compileInspirationRoutine(analysis: InspirationAnalysis, base: R
     : "来源没有明确唇妆证据，可直接跳过；若继续，请使用个人产品薄涂。";
   lip.caption = lip.instruction;
   lip.ttsText = `第五步，${lip.instruction}`;
+  setMotionCueAvailability(lip, Boolean(evidence("lip")));
 
   review.instruction = "对照灵感检查整体是否符合自己的预期。这里没有相似度或美丑评分；你可以返回调整，也可以按自己的感受结束。";
   review.caption = review.instruction;
@@ -360,11 +703,26 @@ export function compileInspirationRoutine(analysis: InspirationAnalysis, base: R
     for (const module of plan.modules) {
       const step = stepBySlot.get(module.slot);
       if (!step) continue;
+      if (!module.include) {
+        step.title = `${step.title.replace(/（可跳过）$/, "")}（可跳过）`;
+        step.instruction = "现有证据没有明确支持这一步。你可以直接跳过；如自行继续，请按个人产品说明操作。";
+        step.caption = step.instruction;
+        step.ttsText = `${step.order === 1 ? "第一" : step.order === 2 ? "第二" : step.order === 3 ? "第三" : step.order === 4 ? "第四" : "第五"}步，现有证据没有明确支持这一步，可以直接跳过。`;
+        step.coachMessage = "没有证据的步骤不需要勉强完成。";
+        setMotionCueAvailability(step, false);
+        continue;
+      }
       step.title = module.title.slice(0, 32);
       step.instruction = module.instruction.slice(0, 220);
       step.caption = module.caption.slice(0, 160);
       step.ttsText = module.ttsText.slice(0, 240);
       step.coachMessage = module.coachMessage.slice(0, 100);
+      if (module.slot === "brow" || module.slot === "blush" || module.slot === "lip") {
+        // The current LLM contract has no trusted structured motion-cue field.
+        // Keep the fixed target region, but do not pair free-form model copy
+        // with an unrelated arrow inherited from the built-in routine.
+        setMotionCueAvailability(step, false);
+      }
       // Capability IDs, target zones and completion rules deliberately remain
       // those of the trusted built-in template, regardless of model output.
     }

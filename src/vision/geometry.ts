@@ -2,8 +2,34 @@ import type {
   NormalizedRect,
   Point3D,
   RuntimeTargetZone,
+  SemanticSide,
   StepSpec
 } from "../domain/types";
+
+export interface StagePoint {
+  x: number;
+  y: number;
+}
+
+/** Mirrored selfie view: the user's anatomical left appears stage-left. */
+export function outwardDirectionForSide(side: SemanticSide): -1 | 1 | undefined {
+  if (side === "user_left") return -1;
+  if (side === "user_right") return 1;
+  return undefined;
+}
+
+/** Orders an existing brow path from its inner endpoint towards the temple. */
+export function orderBrowPointsOutward(points: StagePoint[], side: SemanticSide): StagePoint[] {
+  if (points.length < 2) return [...points];
+  const first = points[0];
+  const last = points[points.length - 1];
+  const firstIsInner = side === "user_left"
+    ? first.x >= last.x
+    : side === "user_right"
+      ? first.x <= last.x
+      : true;
+  return firstIsInner ? [...points] : [...points].reverse();
+}
 
 export function unpackLandmarks(data?: Float32Array): Point3D[] {
   if (!data) return [];
@@ -100,6 +126,7 @@ export function buildTargetZones(step: StepSpec, facePoints: Point3D[]): Runtime
         id: zone.id,
         label: zone.label,
         side: zone.side,
+        visualCue: zone.visualCue,
         kind: "polyline",
         points: anchors,
         tolerance: Math.max(0.012, faceWidth * 0.035)
@@ -111,6 +138,7 @@ export function buildTargetZones(step: StepSpec, facePoints: Point3D[]): Runtime
         id: zone.id,
         label: zone.label,
         side: zone.side,
+        visualCue: zone.visualCue,
         kind: "ellipse",
         center: centroid(anchors),
         radiusX: Math.max(0.012, faceWidth * 0.12),
@@ -123,6 +151,7 @@ export function buildTargetZones(step: StepSpec, facePoints: Point3D[]): Runtime
       id: zone.id,
       label: zone.label,
       side: zone.side,
+      visualCue: zone.visualCue,
       kind: "polygon",
       points: zone.kind === "lips" ? scalePolygon(anchors, 1.15) : anchors
     }];

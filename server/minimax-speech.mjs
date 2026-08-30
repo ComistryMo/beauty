@@ -12,6 +12,8 @@ const MAX_TEXT_LENGTH = 500;
 const DEFAULT_MAX_BILLABLE_CHARS_PER_HOUR = 6_000;
 const DEFAULT_MAX_CALLS_PER_HOUR = 30;
 const BUDGET_WINDOW_MS = 60 * 60 * 1000;
+const MAX_ROUTINE_VERSION_LENGTH = 64;
+const MAX_STEP_ID_LENGTH = 80;
 
 export const SPEECH_PERSONAS = Object.freeze({
   gentle: Object.freeze({
@@ -149,6 +151,45 @@ function cacheKey(text, persona, model) {
   return sha256(JSON.stringify({ text, persona: persona.id, voice: configuredVoice(persona), model }));
 }
 
+function normalizeDynamicSpeechInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new SpeechSynthesisError("INVALID_SPEECH_REQUEST", "语音请求格式不正确。", 422);
+  }
+  const candidate = input;
+  if (typeof candidate.routineId !== "string") {
+    throw new SpeechSynthesisError("INVALID_SPEECH_REQUEST", "语音请求缺少有效的教程编号。", 422);
+  }
+  const routineId = cleanText(candidate.routineId);
+  // Keep the fixed-routine error distinct: it tells callers to use the
+  // pre-generated asset and guarantees that a malformed fixed request never
+  // reaches the provider.
+  if (routineId === fixedSpeech.routineId) return { ...candidate, routineId };
+  if (!/^inspiration-[a-z0-9-]{1,80}$/i.test(routineId)) {
+    throw new SpeechSynthesisError("DYNAMIC_ROUTINE_REQUIRED", "只有用户主动导入的动态教程可以调用 AI 语音。", 422);
+  }
+  if (
+    typeof candidate.routineVersion !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(candidate.routineVersion) ||
+    candidate.routineVersion.length > MAX_ROUTINE_VERSION_LENGTH
+  ) {
+    throw new SpeechSynthesisError("INVALID_SPEECH_REQUEST", "教程版本编号格式不正确。", 422);
+  }
+  if (
+    typeof candidate.stepId !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(candidate.stepId) ||
+    candidate.stepId.length > MAX_STEP_ID_LENGTH
+  ) {
+    throw new SpeechSynthesisError("INVALID_SPEECH_REQUEST", "教程步骤编号格式不正确。", 422);
+  }
+  if (typeof candidate.text !== "string") {
+    throw new SpeechSynthesisError("INVALID_SPEECH_REQUEST", "朗读文字格式不正确。", 422);
+  }
+  return {
+    ...candidate,
+    routineId: routineId.toLowerCase()
+  };
+}
+
 function fromCache(key) {
   const item = cache.get(key);
   if (!item || Date.now() - item.createdAt > CACHE_TTL_MS) {
@@ -228,14 +269,18 @@ export function buildMinimaxSpeechRequest(text, personaId, options = {}) {
   };
 }
 
-async function requestProvider(body, apiKey, fetchImpl) {
+async function requestProvider(body, apiKey, fetchImpl, externalSignal) {
   let response;
   try {
+    const timeoutSignal = AbortSignal.timeout(20_000);
+    const signal = externalSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([externalSignal, timeoutSignal])
+      : externalSignal ?? timeoutSignal;
     response = await fetchImpl(ENDPOINT, {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20_000)
+      signal
     });
   } catch {
     throw new SpeechSynthesisError("TTS_PROVIDER_TIMEOUT", "MiniMax 语音连接超时，请使用设备语音。", 504);
@@ -283,38 +328,76 @@ async function requestProvider(body, apiKey, fetchImpl) {
   };
 }
 
+function waitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const aborted = () => reject(signal.reason);
+    signal.addEventListener("abort", aborted, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+  });
+}
+
+async function consumeSharedSpeech(entry, signal) {
+  entry.consumers += 1;
+  try {
+    return await waitWithSignal(entry.promise, signal);
+  } catch (error) {
+    if (signal?.aborted) throw new SpeechSynthesisError("REQUEST_ABORTED", "Request cancelled.", 499);
+    throw error;
+  } finally {
+    entry.consumers -= 1;
+    // Keep a shared provider request alive for any remaining consumer. This
+    // matters when a phone changes tabs while another teammate is still
+    // waiting for the same dynamic clip.
+    if (signal?.aborted && entry.consumers === 0 && !entry.settled) {
+      entry.controller.abort(signal.reason);
+    }
+  }
+}
+
 export async function synthesizeDynamicSpeech(input, options = {}) {
-  const routineId = cleanText(input?.routineId);
+  if (options.signal?.aborted) {
+    throw new SpeechSynthesisError("REQUEST_ABORTED", "请求已取消。", 499);
+  }
+  const normalizedInput = normalizeDynamicSpeechInput(input);
+  const routineId = normalizedInput.routineId;
   if (routineId === fixedSpeech.routineId) {
     throw new SpeechSynthesisError("FIXED_ASSET_REQUIRED", "固定教程只允许使用预生成音频，不会在运行时调用 MiniMax。", 409);
   }
-  if (!/^inspiration-[a-z0-9-]{1,80}$/i.test(routineId)) {
-    throw new SpeechSynthesisError("DYNAMIC_ROUTINE_REQUIRED", "只有用户主动导入的动态教程可以调用 AI 语音。", 422);
-  }
   const apiKey = options.apiKey ?? process.env.MINIMAX_API_KEY;
   if (!apiKey) throw new SpeechSynthesisError("TTS_NOT_CONFIGURED", "MiniMax AI 语音尚未配置，请使用设备语音。", 503);
-  const body = buildMinimaxSpeechRequest(input?.text, input?.persona, options);
-  const key = cacheKey(body.text, SPEECH_PERSONAS[input.persona], body.model);
+  const body = buildMinimaxSpeechRequest(normalizedInput.text, normalizedInput.persona, options);
+  const key = cacheKey(body.text, SPEECH_PERSONAS[normalizedInput.persona], body.model);
   const cached = fromCache(key);
   if (cached) return { ...cached, cacheHit: true, sharedRequest: false };
   const pending = inFlight.get(key);
-  if (pending) return { ...(await pending), cacheHit: false, sharedRequest: true };
+  if (pending) return { ...(await consumeSharedSpeech(pending, options.signal)), cacheHit: false, sharedRequest: true };
 
-  reserveBudget(apiKey, estimateBillableCharacters(body.text), options);
-  const request = requestProvider(body, apiKey, options.fetchImpl ?? fetch).then((result) => ({
-    ...result,
-    contentType: "audio/mpeg",
-    model: body.model,
-    persona: input.persona
-  }));
-  inFlight.set(key, request);
-  try {
-    const result = await request;
-    putCache(key, result);
-    return { ...result, cacheHit: false, sharedRequest: false };
-  } finally {
-    if (inFlight.get(key) === request) inFlight.delete(key);
+  if (options.signal?.aborted) {
+    throw new SpeechSynthesisError("REQUEST_ABORTED", "请求已取消。", 499);
   }
+  reserveBudget(apiKey, estimateBillableCharacters(body.text), options);
+  const controller = new AbortController();
+  const entry = { controller, consumers: 0, settled: false, promise: undefined };
+  entry.promise = requestProvider(body, apiKey, options.fetchImpl ?? fetch, controller.signal)
+    .then((result) => ({
+      ...result,
+      contentType: "audio/mpeg",
+      model: body.model,
+      persona: normalizedInput.persona
+    }))
+    .then((result) => {
+      putCache(key, result);
+      return result;
+    })
+    .finally(() => {
+      entry.settled = true;
+      if (inFlight.get(key) === entry) inFlight.delete(key);
+    });
+  inFlight.set(key, entry);
+  const result = await consumeSharedSpeech(entry, options.signal);
+  return { ...result, cacheHit: false, sharedRequest: false };
 }
 
 /** Explicit build-time path used by the fixed-audio generator. Runtime API
@@ -333,6 +416,7 @@ export function fixedSpeechSource() {
 }
 
 export function resetSpeechStateForTests() {
+  for (const entry of inFlight.values()) entry.controller.abort();
   cache.clear();
   inFlight.clear();
   callHistory.clear();

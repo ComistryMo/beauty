@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   GuidanceProgress,
   RoutineSpec,
   SessionState,
-  StepSpec
+  StepSpec,
+  VisionLoadProgress
 } from "../domain/types";
 import type { PreflightResult } from "../vision/preflight";
-import type { SpeechStatus } from "../services/speech";
-import type { CloudSpeechStatus } from "../services/cloudSpeech";
-import type { CameraCapability } from "../services/camera";
+import type { SpeechStatus } from "./services/speech";
+import type { CloudSpeechStatus } from "./services/cloudSpeech";
+import type { CameraCapability } from "./services/camera";
 import {
   capabilityLabels,
   checkInspirationLink,
@@ -17,9 +18,21 @@ import {
   requestInspirationImport,
   type InspirationAnalysis
 } from "../domain/inspiration";
-import { naturalGlowRoutine, validateRoutine } from "../domain/routine";
+import { allRoutines, naturalGlowRoutine, validateRoutine } from "../domain/routine";
 
-function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: RoutineSpec): void }) {
+interface InspirationServiceConfig {
+  status: "loading" | "ready" | "unavailable";
+  intelligentAnalysisAvailable: boolean;
+  maxCallsPerHour?: number;
+}
+
+function InspirationImportCard({
+  onUseRoutine,
+  onRoutineSelected
+}: {
+  onUseRoutine(routine: RoutineSpec): void;
+  onRoutineSelected(title: string): void;
+}) {
   const [link, setLink] = useState("");
   const [sourceCopy, setSourceCopy] = useState("");
   const [screenshots, setScreenshots] = useState<File[]>([]);
@@ -28,34 +41,139 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState(false);
+  const [draftRoutine, setDraftRoutine] = useState<RoutineSpec>();
+  const [confirmed, setConfirmed] = useState(false);
+  const [loadingStage, setLoadingStage] = useState("");
+  const [loadingSeconds, setLoadingSeconds] = useState(0);
+  const [serviceConfig, setServiceConfig] = useState<InspirationServiceConfig>({
+    status: "loading",
+    intelligentAnalysisAvailable: false
+  });
+  const abortRef = useRef<AbortController | undefined>(undefined);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const linkCheck = useMemo(() => checkInspirationLink(link), [link]);
+  const hasLocalEvidence = sourceCopy.trim().length > 0 || screenshots.length > 0;
+  const canImport = (link.trim() ? linkCheck.valid : hasLocalEvidence) && !loading;
   const generatedRoutine = useMemo(
     () => analysis ? compileInspirationRoutine(analysis, naturalGlowRoutine) : undefined,
     [analysis]
   );
 
+  useEffect(() => {
+    setDraftRoutine(generatedRoutine ? structuredClone(generatedRoutine) : undefined);
+    setConfirmed(false);
+  }, [generatedRoutine]);
+
+  useEffect(() => {
+    if (!loading) {
+      setLoadingSeconds(0);
+      return;
+    }
+    const startedAt = performance.now();
+    const update = () => setLoadingSeconds(Math.floor((performance.now() - startedAt) / 1_000));
+    update();
+    const handle = window.setInterval(update, 1_000);
+    return () => window.clearInterval(handle);
+  }, [loading]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch("/api/inspiration/config", {
+      headers: { accept: "application/json" },
+      cache: "no-store",
+      signal: controller.signal
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json() as {
+        ok?: boolean;
+        intelligentAnalysis?: { available?: boolean; maxCallsPerHour?: number };
+      };
+      if (!payload.ok) throw new Error("config unavailable");
+      setServiceConfig({
+        status: "ready",
+        intelligentAnalysisAvailable: payload.intelligentAnalysis?.available === true,
+        maxCallsPerHour: payload.intelligentAnalysis?.maxCallsPerHour
+      });
+    }).catch((reason) => {
+      if (reason instanceof DOMException && reason.name === "AbortError") return;
+      setServiceConfig({ status: "unavailable", intelligentAnalysisAvailable: false });
+      setUseLlm(false);
+    });
+    return () => controller.abort();
+  }, []);
+
+  const resetResult = () => {
+    setAnalysis(undefined);
+    setDraftRoutine(undefined);
+    setSelected(false);
+    setConfirmed(false);
+  };
+
+  const invalidateDraftApproval = () => {
+    setSelected(false);
+    setConfirmed(false);
+    setError("");
+  };
+
   const importContent = async () => {
+    // The submit button is disabled after the first render update, but a
+    // double tap can arrive in the same event loop turn on touch devices.
+    // The controller ref is set synchronously, so this guard prevents a
+    // duplicate OCR/LLM request (and duplicate cost) before React re-renders.
+    if (loading || abortRef.current) return;
     setError("");
     setAnalysis(undefined);
     setSelected(false);
-    if (!linkCheck.valid || !linkCheck.normalizedUrl) {
+    if (link.trim() && (!linkCheck.valid || !linkCheck.normalizedUrl)) {
       setError(linkCheck.message);
       return;
     }
+    if (!link.trim() && !hasLocalEvidence) {
+      setError("请粘贴小红书链接，或提供帖子文字/至少一张截图。");
+      return;
+    }
     setLoading(true);
+    setLoadingStage(screenshots.length
+      ? "正在压缩截图，随后上传到团队服务器……"
+      : link.trim()
+        ? "正在连接团队服务器并读取公开正文……"
+        : "正在把你提供的文字整理为妆容证据……");
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const encoded = await Promise.all(screenshots.slice(0, 3).map(prepareInspirationScreenshot));
+      // Decode/resize one phone image at a time. Three 12MP screenshots can
+      // otherwise keep several decoded bitmaps and canvases alive together,
+      // which is enough to evict Safari tabs on memory-constrained iPhones.
+      const encoded: Awaited<ReturnType<typeof prepareInspirationScreenshot>>[] = [];
+      const selectedScreenshots = screenshots.slice(0, 3);
+      for (let index = 0; index < selectedScreenshots.length; index += 1) {
+        if (controller.signal.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+        setLoadingStage(selectedScreenshots.length > 1
+          ? "正在压缩第 " + (index + 1) + "/" + selectedScreenshots.length + " 张截图，请稍等…"
+          : "正在压缩截图，随后上传到团队服务器……"
+        );
+        encoded.push(await prepareInspirationScreenshot(selectedScreenshots[index], controller.signal));
+      }
+      setLoadingStage(useLlm
+        ? "正在整理证据并进行受控智能分析……"
+        : screenshots.length
+          ? "正在执行本地 OCR 并整理步骤……"
+          : "正在使用规则编译器生成六步草稿……");
       const result = await requestInspirationImport({
         url: linkCheck.normalizedUrl,
         userText: sourceCopy,
         screenshots: encoded,
         useLlm
-      });
+      }, controller.signal);
       setAnalysis(result);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "导入失败，请稍后重试。");
     } finally {
+      if (abortRef.current === controller) abortRef.current = undefined;
       setLoading(false);
+      setLoadingStage("");
     }
   };
 
@@ -63,13 +181,13 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
     <section className="inspiration-card" aria-labelledby="inspiration-title">
       <div className="inspiration-heading">
         <div>
-          <p className="eyebrow">灵感导入 · 可运行 Demo</p>
+        <p className="eyebrow">灵感导入 · 测试版</p>
           <h2 id="inspiration-title">把喜欢的妆容，变成能跟着做的步骤</h2>
         </div>
         <span className="lab-chip">LAB</span>
       </div>
       <p>
-        粘贴小红书公开分享链接，系统会在本机团队服务器读取公开正文，并尝试对帖子图片或你主动选择的截图做 OCR。
+        粘贴小红书公开分享链接；如果链接读取受限，也可以只粘贴帖子文字或上传截图。系统会在本机团队服务器整理证据并生成可修改的教程草稿。
         <strong>默认只在当前无界妆伴服务器处理且不保存；只有主动勾选 MiniMax 测试时，才会发送受限素材。</strong>
       </p>
       <form
@@ -79,7 +197,7 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
           void importContent();
         }}
       >
-        <label htmlFor="inspiration-link">公开帖子链接</label>
+        <label htmlFor="inspiration-link">公开帖子链接（链接、文字或截图至少提供一项）</label>
         <div className="inspiration-link-row">
           <input
             id="inspiration-link"
@@ -88,59 +206,110 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
             autoComplete="off"
             placeholder="https://xhslink.cn/o/..."
             value={link}
+            disabled={loading}
             onChange={(event) => {
               setLink(event.target.value);
-              setAnalysis(undefined);
-              setSelected(false);
+              resetResult();
             }}
           />
-          <button className="button secondary" type="submit" disabled={loading || !linkCheck.valid}>
+          <button className="button secondary" type="submit" disabled={!canImport}>
             {loading ? "正在读取并识别…" : "读取并生成教程"}
           </button>
         </div>
+        {link.trim() && (
+          <small className={`field-help ${linkCheck.valid ? "valid-copy" : "invalid-copy"}`}>
+            {linkCheck.message}
+          </small>
+        )}
         <label htmlFor="inspiration-copy">帖子文字（可选）</label>
         <textarea
           id="inspiration-copy"
           rows={3}
           placeholder="例如：清透底妆、自然眉、膏状腮红……"
           value={sourceCopy}
-          onChange={(event) => setSourceCopy(event.target.value)}
+          maxLength={4_000}
+          disabled={loading}
+          onChange={(event) => {
+            setSourceCopy(event.target.value);
+            resetResult();
+          }}
         />
+        <small className="field-help">平台页面读不到时，这段文字会作为主要证据；请粘贴你能看到的步骤，不要填写账号或私密信息。{sourceCopy.length}/4000</small>
         <label htmlFor="inspiration-screenshots">补充截图（可选，最多 3 张，每张不超过 6MB）</label>
         <input
           id="inspiration-screenshots"
           type="file"
           accept="image/png,image/jpeg,image/webp"
           multiple
+          ref={fileInputRef}
+          disabled={loading}
           onChange={(event) => {
             const files = Array.from(event.target.files ?? []);
             if (files.length > 3) setError("最多选择 3 张截图；已保留前 3 张。");
             setScreenshots(files.slice(0, 3));
-            setAnalysis(undefined);
-            setSelected(false);
+            resetResult();
           }}
         />
-        <label className="llm-consent-row">
+        {screenshots.length > 0 && (
+          <ul className="selected-files" aria-label="已选择的截图">
+            {screenshots.map((file, index) => (
+              <li key={`${file.name}-${file.lastModified}`}>
+                <span>{file.name} · {(file.size / 1024 / 1024).toFixed(1)} MB</span>
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    setScreenshots((items) => items.filter((_, itemIndex) => itemIndex !== index));
+                    if (fileInputRef.current) fileInputRef.current.value = "";
+                    resetResult();
+                  }}
+                >删除</button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <label className={`llm-consent-row ${serviceConfig.intelligentAnalysisAvailable ? "" : "disabled"}`}>
           <input
             type="checkbox"
             checked={useLlm}
+            disabled={loading || !serviceConfig.intelligentAnalysisAvailable}
             onChange={(event) => {
               setUseLlm(event.target.checked);
-              setAnalysis(undefined);
-              setSelected(false);
+              resetResult();
             }}
           />
           <span>
-            使用 MiniMax 智能分析（测试）
-            <small>会把公开正文、OCR 摘录和最多一张低细节图片发送给 MiniMax；相同请求会合并，服务端默认每小时最多 6 次真实调用，未勾选时零调用。</small>
+            {serviceConfig.status === "loading"
+              ? "正在检查智能分析是否可用"
+              : serviceConfig.intelligentAnalysisAvailable
+                ? "使用 MiniMax 智能分析（测试）"
+                : "MiniMax 智能分析当前未配置"}
+            <small>
+              {serviceConfig.intelligentAnalysisAvailable
+                ? `会把公开正文、OCR 摘录和最多一张低细节图片发送给 MiniMax；未勾选时零调用，每小时最多 ${serviceConfig.maxCallsPerHour ?? 6} 次真实调用。`
+                : "仍可使用规则编译器生成完整六步草稿，不影响链接、文字或 OCR 导入。"}
+            </small>
           </span>
         </label>
       </form>
+      {loading && (
+        <div className="import-loading">
+          <span className="loading-mark small" aria-hidden="true" />
+          <div>
+            <strong role="status" aria-live="polite" aria-atomic="true">{loadingStage}</strong>
+            <p aria-hidden="true">已等待 {loadingSeconds} 秒。首次 OCR 可能较慢，请保持页面在前台。</p>
+          </div>
+          <button className="button ghost" type="button" onClick={() => abortRef.current?.abort()}>取消本次导入</button>
+        </div>
+      )}
       {error && <div className="import-result invalid" role="alert"><strong>导入未完成</strong><p>{error}</p></div>}
-      {analysis && generatedRoutine && (
+      {analysis && draftRoutine && (
         <div className="import-result valid">
-          <strong role="status" aria-live="polite">已生成：{generatedRoutine.title}</strong>
+          <strong role="status" aria-live="polite">已生成草稿：{draftRoutine.title}</strong>
           <p>识别方式：{analysis.source.methods.map((method) => ({ public_text: "公开正文", user_text: "补充文字", ocr: "本地 OCR", llm: "MiniMax 结构化分析" })[method]).join(" + ")}</p>
+          <p>页面状态：{analysis.source.pageStatus === "unavailable" ? `未读取（${analysis.source.pageMessage}），已使用你提供的证据` : "已读取公开正文"}</p>
+          {analysis.processing && <p>处理耗时 {(analysis.processing.durationMs / 1000).toFixed(1)} 秒 · 用户截图 {analysis.processing.screenshotCount} 张 · OCR 成功 {analysis.processing.ocrSuccessCount} 张 · 帖子图片成功 {analysis.processing.remoteImageCount} 张</p>}
           {analysis.llm?.requested && (
             <div className={`llm-result ${analysis.llm.used ? "used" : "fallback"}`}>
               <strong>{analysis.llm.used ? "MiniMax 分析已使用" : "MiniMax 未使用，已安全降级"}</strong>
@@ -157,17 +326,54 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
           <div className="signal-list" aria-label="识别到的妆容模块">
             {analysis.topics.map((topic) => <span key={topic.id}>{topic.label} · {Math.round(topic.confidence * 100)}%</span>)}
           </div>
+          <details className="evidence-details">
+            <summary>查看步骤证据</summary>
+            <ul>{analysis.topics.map((topic) => <li key={topic.id}><strong>{topic.label}：</strong>{topic.evidence}<small>来源：{(topic.evidenceIds ?? []).map((id) => id === "public-text" ? "公开正文" : id === "user-text" ? "补充文字" : `OCR ${id.replace("ocr-", "")}`).join("、") || "未标注"}</small></li>)}</ul>
+          </details>
           {analysis.ocr.length > 0 && (
             <details>
               <summary>OCR 结果（{analysis.ocr.length} 张）</summary>
               <ul>{analysis.ocr.map((item) => <li key={`${item.origin}-${item.label}`}><strong>{item.label}：</strong>{item.excerpt || "未识别到清晰文字"}（置信度 {item.confidence}%）</li>)}</ul>
             </details>
           )}
-          <h3>统一步骤与现有能力</h3>
-          <ol className="generated-plan">
-            {generatedRoutine.steps.map((step) => (
+          <h3>逐步预览与修改</h3>
+          <p>请核对机器草稿。修改只影响当前会话，不会上传或保存。</p>
+          <ol className="generated-plan editable-plan">
+            {draftRoutine.steps.map((step, index) => (
               <li key={step.id}>
-                <strong>{step.order}. {step.title}</strong>
+                <label htmlFor={`draft-title-${step.id}`}>{step.order}. 步骤标题</label>
+                <input
+                  id={`draft-title-${step.id}`}
+                  value={step.title}
+                  maxLength={32}
+                  onChange={(event) => {
+                    invalidateDraftApproval();
+                    setDraftRoutine((routine) => {
+                      if (!routine) return routine;
+                      const next = structuredClone(routine);
+                      next.steps[index].title = event.target.value;
+                      return next;
+                    });
+                  }}
+                />
+                <label htmlFor={`draft-instruction-${step.id}`}>指导文字</label>
+                <textarea
+                  id={`draft-instruction-${step.id}`}
+                  rows={3}
+                  value={step.instruction}
+                  maxLength={220}
+                  onChange={(event) => {
+                    invalidateDraftApproval();
+                    setDraftRoutine((routine) => {
+                      if (!routine) return routine;
+                      const next = structuredClone(routine);
+                      next.steps[index].instruction = event.target.value;
+                      next.steps[index].caption = event.target.value.slice(0, 160);
+                      next.steps[index].ttsText = `第${step.order}步，${event.target.value}`.slice(0, 240);
+                      return next;
+                    });
+                  }}
+                />
                 <div className="capability-list">
                   {step.capabilityIds.map((id) => <span key={id}>{capabilityLabels[id]}</span>)}
                 </div>
@@ -175,21 +381,32 @@ function InspirationImportCard({ onUseRoutine }: { onUseRoutine(routine: Routine
             ))}
           </ol>
           <ul className="import-warnings">{analysis.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+          <label className="draft-confirm-row">
+            <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
+            <span>我已逐步核对这份机器生成草稿，理解它未经专家审核，且眼影、眼线、底妆等文字步骤不会被视觉系统判断完成质量。</span>
+          </label>
           <button
             className="button primary"
             type="button"
+            disabled={!confirmed || selected}
             onClick={() => {
-              const errors = validateRoutine(generatedRoutine);
+              const errors = validateRoutine(draftRoutine);
               if (errors.length) {
                 setError(`教程契约校验失败：${errors[0]}`);
                 return;
               }
-              onUseRoutine(generatedRoutine);
+              onUseRoutine(draftRoutine);
               setSelected(true);
+              onRoutineSelected(draftRoutine.title);
             }}
           >
-            {selected ? "已选择这个教程" : "使用这个教程"}
+            {selected ? "已选择这个教程" : confirmed ? "确认并使用这个教程" : "核对并勾选确认后使用"}
           </button>
+          {selected && (
+            <p className="selection-next-step" role="status">
+              已设为当前教程。页面已带你前往“开始方式”，可选择实时镜面或无相机教程。
+            </p>
+          )}
         </div>
       )}
       <details className="import-pipeline">
@@ -213,7 +430,9 @@ interface ConsentProps {
   onFontScale(scale: SessionState["fontScale"]): void;
   fontScale: SessionState["fontScale"];
   cameraCapability: CameraCapability;
+  activeRoutine: RoutineSpec;
   onUseRoutine(routine: RoutineSpec): void;
+  onCallAssistant?(routine: RoutineSpec): void;
 }
 
 export function ConsentScreen({
@@ -224,18 +443,67 @@ export function ConsentScreen({
   onFontScale,
   fontScale,
   cameraCapability,
-  onUseRoutine
+  activeRoutine,
+  onUseRoutine,
+  onCallAssistant
 }: ConsentProps) {
+  const [networkCheck, setNetworkCheck] = useState<{
+    status: "idle" | "testing" | "success" | "error";
+    message: string;
+  }>({ status: "idle", message: "" });
+  const startSectionRef = useRef<HTMLElement>(null);
+  const [routineSelectionNotice, setRoutineSelectionNotice] = useState("");
+
+  const focusStartSection = (title: string) => {
+    setRoutineSelectionNotice(`当前教程已切换为“${title}”。请选择开始方式。`);
+    window.requestAnimationFrame(() => {
+      startSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      startSectionRef.current?.focus({ preventScroll: true });
+    });
+  };
+
+  const checkNetwork = async () => {
+    setNetworkCheck({ status: "testing", message: "正在测试与演示电脑的连接……" });
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 20_000);
+    try {
+      const health = await fetch("/api/health", { cache: "no-store", signal: controller.signal });
+      const healthPayload = await health.json() as { ok?: boolean; checks?: { compressedVisionAssets?: string } };
+      if (!health.ok || !healthPayload.ok) throw new Error("演示服务或视觉资源未准备完成");
+      const startedAt = performance.now();
+      const response = await fetch(`/api/network-test?t=${Date.now()}`, { cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error(`测速请求返回 ${response.status}`);
+      const payload = await response.arrayBuffer();
+      const elapsedMs = Math.max(1, performance.now() - startedAt);
+      const megabitsPerSecond = payload.byteLength * 8 / elapsedMs / 1_000;
+      const estimateSeconds = Math.ceil(6.8 * 8 / Math.max(0.05, megabitsPerSecond));
+      const quality = megabitsPerSecond >= 2 ? "连接良好" : megabitsPerSecond >= 0.5 ? "连接偏慢" : "连接很慢";
+      setNetworkCheck({
+        status: "success",
+        message: `${quality}：约 ${megabitsPerSecond.toFixed(1)} Mbps；首次视觉资源预计至少 ${estimateSeconds} 秒。压缩资源 ${healthPayload.checks?.compressedVisionAssets ?? "状态未知"}。`
+      });
+    } catch (error) {
+      const timedOut = error instanceof DOMException && error.name === "AbortError";
+      setNetworkCheck({
+        status: "error",
+        message: timedOut
+          ? "20 秒内未完成连接测试。请确认手机 Tailscale 为 Connected，并关闭低电量模式后重试。"
+          : `连接测试失败：${error instanceof Error ? error.message : "无法访问演示电脑"}。`
+      });
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
   return (
     <main className="landing page-frame" id="main-content">
       <section className="hero-card">
         <p className="eyebrow">AI × 美妆 × 包容体验</p>
         <h1>无界妆伴</h1>
-        <p className="hero-lead">现在做什么、做在哪里、下一步是什么——按自己的节奏完成一套自然气色妆。</p>
+        <p className="hero-lead">现在做什么、做在哪里、下一步是什么——选一个适合当下场景的妆容，按自己的节奏完成。</p>
         <div className="prototype-banner" role="status">功能开发原型 · 教程内容待专业化妆师签字审核</div>
       </section>
 
-      <InspirationImportCard onUseRoutine={onUseRoutine} />
+      <InspirationImportCard onUseRoutine={onUseRoutine} onRoutineSelected={focusStartSection} />
 
       {notice && <div className="notice-card" role="status">{notice}</div>}
       {error && <div className="error-card" role="alert">{error}</div>}
@@ -249,38 +517,39 @@ export function ConsentScreen({
         </ol>
       </section>
 
-      <section className="privacy-card" aria-labelledby="privacy-title">
-        <h2 id="privacy-title">开启摄像头前，请先了解</h2>
-        <ul className="privacy-list">
-          <li><strong>用途：</strong>只用于实时显示镜面、定位脸部和可选手部提示。</li>
-          <li><strong>处理位置：</strong>视频帧和关键点默认只在当前浏览器内存处理。</li>
-          <li><strong>不会做：</strong>不录制视频、不保存截图或帧、不上传、不持久化，不识别身份、肤色或皮肤疾病。</li>
-          <li><strong>随时撤回：</strong>退出、完成或切换到无相机教程时会停止摄像头。</li>
-        </ul>
-        <p className="privacy-note">浏览器系统权限弹窗会在您点击“同意并开启镜子”之后出现。网页不会请求麦克风。</p>
-        <p
-          id="camera-capability-status"
-          className={`camera-capability-status ${cameraCapability.available ? "available" : "unavailable"}`}
-          role="status"
-        >
-          {cameraCapability.message}
-        </p>
-        <div className="action-stack">
-          <button
-            className="button primary large"
-            type="button"
-            onClick={onCamera}
-            disabled={!cameraCapability.available}
-            aria-describedby="camera-capability-status"
-          >
-            {cameraCapability.available ? "同意并开启镜子" : "当前连接无法开启镜子"}
-          </button>
-          <button className="button secondary large" type="button" onClick={onFallback}>不用摄像头，阅读完整教程</button>
-        </div>
-      </section>
-
       <section className="quick-settings" aria-labelledby="font-title">
-        <h2 id="font-title">文字大小</h2>
+        <div className="routine-picker-heading">
+          <div>
+            <p className="step-kicker">六套妆容起点</p>
+            <h2 id="routine-picker-title">选择妆容</h2>
+          </div>
+          <span>不满意还可导入灵感</span>
+        </div>
+        <div className="routine-picker" aria-labelledby="routine-picker-title">
+          {allRoutines.map((routine) => {
+            const selected = activeRoutine.id === routine.id;
+            return (
+              <button
+                key={routine.id}
+                className="routine-option"
+                type="button"
+                aria-pressed={selected}
+                onClick={() => {
+                  onUseRoutine(routine);
+                  focusStartSection(routine.title);
+                }}
+              >
+                <span className="routine-option-topline">
+                  <strong>{routine.title}</strong>
+                  <small>{routine.estimatedMinutes[0]}–{routine.estimatedMinutes[1]} 分钟</small>
+                </span>
+                <span>{routine.description}</span>
+                <small>{selected ? "当前已选择" : "选择这套"}</small>
+              </button>
+            );
+          })}
+        </div>
+        <h2 id="font-title" className="setting-subtitle">文字大小</h2>
         <div className="segmented" role="group" aria-label="文字大小">
           {(["standard", "large", "x-large"] as const).map((scale, index) => (
             <button
@@ -294,6 +563,68 @@ export function ConsentScreen({
           ))}
         </div>
       </section>
+
+      <section
+        className="privacy-card"
+        aria-labelledby="privacy-title"
+        ref={startSectionRef}
+        tabIndex={-1}
+      >
+        <p className="step-kicker">当前教程</p>
+        <h2 className="current-routine-title">{activeRoutine.title}</h2>
+        <p>{activeRoutine.description}</p>
+        {routineSelectionNotice && <p className="selection-next-step" role="status">{routineSelectionNotice}</p>}
+        <h2 id="privacy-title">选择开始方式</h2>
+        <ul className="privacy-list">
+          <li><strong>用途：</strong>只用于实时显示镜面、定位脸部和可选手部提示。</li>
+          <li><strong>处理位置：</strong>视频帧和关键点默认只在当前浏览器内存处理。</li>
+          <li><strong>不会做：</strong>不录制视频、不保存截图或帧、不上传、不持久化，不识别身份、肤色或皮肤疾病。</li>
+          <li><strong>随时撤回：</strong>退出、完成或切换到无相机教程时会停止摄像头。</li>
+        </ul>
+        <p className="privacy-note">摄像头权限弹窗只会在您点击“同意并开启镜子”后出现。麦克风也不会后台开启；只有通话中主动点击“开始说话”时，浏览器才会请求一次语音输入权限。</p>
+        <p
+          id="camera-capability-status"
+          className={`camera-capability-status ${cameraCapability.available ? "available" : "unavailable"}`}
+          role="status"
+        >
+          {cameraCapability.message}
+        </p>
+        <div className="network-check-card">
+          <button
+            className="button ghost"
+            type="button"
+            onClick={() => void checkNetwork()}
+            disabled={networkCheck.status === "testing"}
+          >
+            {networkCheck.status === "testing" ? "正在检测网络…" : "先检测模型下载网络"}
+          </button>
+          {networkCheck.message && (
+            <p role={networkCheck.status === "error" ? "alert" : "status"}>{networkCheck.message}</p>
+          )}
+        </div>
+        <div className="action-stack">
+          {onCallAssistant && (
+            <button
+              className="button primary large assistant-entry-button"
+              type="button"
+              onClick={() => onCallAssistant(activeRoutine)}
+            >
+              先呼叫小愈，边聊边开始
+            </button>
+          )}
+          <button
+            className="button primary large"
+            type="button"
+            onClick={onCamera}
+            disabled={!cameraCapability.available}
+            aria-describedby="camera-capability-status"
+          >
+            {cameraCapability.available ? "同意并开启镜子" : "当前连接无法开启镜子"}
+          </button>
+          <button className="button secondary large" type="button" onClick={onFallback}>不用摄像头，阅读完整教程</button>
+        </div>
+      </section>
+
     </main>
   );
 }
@@ -301,6 +632,16 @@ export function ConsentScreen({
 interface StartingProps {
   onCancel(): void;
   onFallback(): void;
+}
+
+interface CameraStartingPanelProps {
+  elapsedSeconds: number;
+  loadProgress?: VisionLoadProgress;
+  online: boolean;
+  retryCount: number;
+  onCancel(): void;
+  onMirrorFallback(): void;
+  onRetry(): void;
 }
 
 export function CameraStartingScreen({ onCancel, onFallback }: StartingProps) {
@@ -317,15 +658,67 @@ export function CameraStartingScreen({ onCancel, onFallback }: StartingProps) {
   );
 }
 
-export function CameraStartingPanel({ onCancel, onFallback }: StartingProps) {
+export function CameraStartingPanel({
+  elapsedSeconds,
+  loadProgress,
+  online,
+  retryCount,
+  onCancel,
+  onMirrorFallback,
+  onRetry
+}: CameraStartingPanelProps) {
+  const resourceLabel = loadProgress?.resource === "runtime"
+    ? "视觉运行环境"
+    : loadProgress?.resource === "face"
+      ? "人脸模型"
+      : "手部模型";
+  const percent = loadProgress?.totalBytes && loadProgress.loadedBytes !== undefined
+    ? Math.min(100, Math.round(loadProgress.loadedBytes / loadProgress.totalBytes * 100))
+    : undefined;
+  const progressText = loadProgress
+    ? loadProgress.stage === "retrying"
+      ? `${resourceLabel}连接中断，正在进行第 ${loadProgress.attempt} 次尝试。`
+      : loadProgress.stage === "initializing"
+        ? `${resourceLabel}已下载，正在手机本地初始化。`
+        : `${resourceLabel}正在下载${percent === undefined ? "" : `：${percent}%`}。`
+    : undefined;
+  const loadingMessage = !online
+    ? "手机当前处于离线状态。请恢复 Wi-Fi/移动网络和 Tailscale 连接后重试。"
+    : progressText ?? (elapsedSeconds < 10
+    ? "正在读取本地模型，镜面已经可以使用。"
+    : elapsedSeconds < 30
+      ? "首次使用需要下载约 8 MB 的压缩资源（解压后约 16 MB），网络较慢时会多等一会儿。"
+      : "仍在本机加载。您可以继续等待、重新连接，或保留镜面改用按钮教程。");
   return (
     <section className="side-panel preflight-panel" aria-labelledby="camera-starting-panel-title">
       <p className="step-kicker">摄像头已连接</p>
       <h1 id="camera-starting-panel-title" tabIndex={-1}>正在加载本地分析</h1>
-      <p className="lead-in">镜面会先显示，面部模型在后台加载。若模型不可用，仍可保留镜面并使用按钮完成教程。</p>
+      <p className="lead-in">镜面会先显示，面部模型在后台加载。固定模型只需首次下载，后续访问通常会更快。</p>
+      <p className="model-loading-status" role="status" aria-live="polite" aria-atomic="true">
+        {loadingMessage}
+      </p>
+      {loadProgress?.stage === "downloading" && percent !== undefined && (
+        <div
+          className="model-download-progress"
+          role="progressbar"
+          aria-label={`${resourceLabel}下载进度`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent}
+        >
+          <span style={{ width: `${percent}%` }} />
+        </div>
+      )}
+      <p className="model-loading-elapsed" aria-hidden="true">已等待 {elapsedSeconds} 秒</p>
+      <p className="model-loading-note">加载期间请保持 Safari 在前台，不要锁屏或切换应用。只要下载仍有进展，系统不会因总等待时间较长而中止。</p>
       <div className="action-row">
         <button className="button secondary" type="button" onClick={onCancel}>取消</button>
-        <button className="button ghost" type="button" onClick={onFallback}>改用无相机教程</button>
+        {(elapsedSeconds >= 15 || !online || (loadProgress?.attempt ?? 1) > 1) && (
+          <button className="button secondary" type="button" onClick={onRetry} disabled={!online}>
+            {retryCount > 0 ? `再次重试（${retryCount}）` : "重新连接并下载"}
+          </button>
+        )}
+        <button className="button ghost" type="button" onClick={onMirrorFallback}>保留镜面，使用按钮教程</button>
       </div>
     </section>
   );
@@ -595,6 +988,9 @@ export function GuidePanel({
   onExit
 }: GuideProps) {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const targetZoneTitleId = useId();
+  const targetZoneIds = useMemo(() => new Set(step.targetZones.map((zone) => zone.id)), [step.targetZones]);
+  const observedTargetZoneCount = guidance.observedZoneIds.filter((id) => targetZoneIds.has(id)).length;
   useEffect(() => headingRef.current?.focus(), [step.id]);
   return (
     <section className="side-panel guide-panel" aria-labelledby="step-title">
@@ -615,6 +1011,11 @@ export function GuidePanel({
       </div>
       <h1 id="step-title" ref={headingRef} tabIndex={-1}>{step.title}</h1>
       <p className="main-instruction">{step.instruction}</p>
+      {step.actionCues && step.actionCues.length > 0 && (
+        <ol className="action-cues" aria-label="本步动作顺序">
+          {step.actionCues.map((cue) => <li key={cue}>{cue}</li>)}
+        </ol>
+      )}
       <div className="coach-note"><span aria-hidden="true">✦</span><p>{step.coachMessage}</p></div>
       <div className="caption-card" aria-label="持续字幕">{step.caption}</div>
 
@@ -624,8 +1025,40 @@ export function GuidePanel({
           <div className="feedback-card">
             <strong>实时建议</strong>
             <p>{guidance.message}</p>
-            {guidance.observedZoneIds.length > 0 && <small>已观察区域：{guidance.observedZoneIds.length}/{step.targetZones.length || 1}</small>}
+            {step.targetZones.length > 0 && (
+              <small>
+                已观察区域：{observedTargetZoneCount}/{step.targetZones.length}
+              </small>
+            )}
           </div>
+          {step.targetZones.length > 0 && (
+            <section className="target-zone-checklist" aria-labelledby={targetZoneTitleId}>
+              <div className="target-zone-checklist-heading">
+                <strong id={targetZoneTitleId}>操作位置</strong>
+                <span>{observedTargetZoneCount}/{step.targetZones.length} 已观察</span>
+              </div>
+              <ul>
+                {step.targetZones.map((zone) => {
+                  const observed = guidance.observedZoneIds.includes(zone.id);
+                  const active = guidance.activeZoneIds.includes(zone.id);
+                  const state = observed ? "done" : active ? "active" : "pending";
+                  const label = observed ? "已观察到操作" : active ? "手在建议区域" : "等待操作";
+                  return (
+                    <li key={zone.id} data-state={state}>
+                      <span className="target-zone-checklist-icon" aria-hidden="true">
+                        {observed ? "✓" : active ? "•" : "○"}
+                      </span>
+                      <span>
+                        <strong>{zone.label}</strong>
+                        <small>{label}</small>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+              <p>位置框和状态都是辅助建议，不评分；看着舒服就可以按“下一步”。</p>
+            </section>
+          )}
           <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
             {guidanceAnnouncement}
           </p>
@@ -736,14 +1169,15 @@ export function ReviewPanel({
 }
 
 interface CompletedProps {
+  routineTitle: string;
   onRestart(): void;
 }
 
-export function CompletedScreen({ onRestart }: CompletedProps) {
+export function CompletedScreen({ routineTitle, onRestart }: CompletedProps) {
   return (
     <main className="center-page page-frame" id="main-content">
       <div className="completion-mark" aria-hidden="true">✓</div>
-      <h1 tabIndex={-1}>今天的自然气色妆已完成</h1>
+      <h1 tabIndex={-1}>今天的{routineTitle}已完成</h1>
       <p className="hero-lead">没有分数，也没有排名。摄像头和实时分析已经关闭。</p>
       <div className="privacy-confirmation" role="status">本次会话没有保存照片、视频或人脸关键点。</div>
       <button className="button primary large" type="button" onClick={onRestart}>回到首页</button>

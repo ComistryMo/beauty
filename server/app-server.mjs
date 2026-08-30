@@ -1,10 +1,13 @@
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { createGzip } from "node:zlib";
+import { createHealthApiHandler } from "./health-api.mjs";
 import { createInspirationApiHandler } from "./inspiration-api.mjs";
 import { createSpeechApiHandler } from "./speech-api.mjs";
-import { disposeOcr } from "./inspiration-core.mjs";
+import { disposeOcr, warmOcr } from "./inspiration-core.mjs";
 
 const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const distRoot = join(projectRoot, "dist");
@@ -22,7 +25,9 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Inval
 if (!dev && !existsSync(join(distRoot, "index.html"))) throw new Error("dist/index.html is missing. Run npm run build:share first.");
 
 const api = createInspirationApiHandler();
-const speechApi = createSpeechApiHandler({ staticRoot: dev ? join(projectRoot, "public") : distRoot });
+const staticRoot = dev ? join(projectRoot, "public") : distRoot;
+const speechApi = createSpeechApiHandler({ staticRoot });
+const healthApi = createHealthApiHandler({ staticRoot });
 const mime = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
@@ -38,24 +43,92 @@ const mime = {
   ".task": "application/octet-stream"
 };
 
-function serveStatic(request, response) {
-  const pathname = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname);
+const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
+// Vision WASM files are precompressed by build:share. Serving those ready-made
+// files removes about 8 MB from a cold mobile download without spending CPU on
+// every request. Other text formats remain cheap enough to compress on demand.
+const compressible = new Set([".css", ".html", ".js", ".json", ".svg"]);
+
+async function serveStatic(request, response) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    response.writeHead(405, { "content-type": "text/plain; charset=utf-8", allow: "GET, HEAD" }).end("Method not allowed");
+    return;
+  }
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname);
+  } catch {
+    // A malformed percent escape must be a client error, not an uncaught
+    // URIError that becomes a generic 500 response (and noisy server log).
+    response.writeHead(400, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }).end("Bad request");
+    return;
+  }
   const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
   let file = resolve(distRoot, relative);
   if (file !== distRoot && !file.startsWith(`${distRoot}${sep}`)) {
     response.writeHead(400).end("Bad request");
     return;
   }
-  if (!existsSync(file) || !statSync(file).isFile()) file = join(distRoot, "index.html");
+  if (!existsSync(file) || !statSync(file).isFile()) {
+    const assetLike = pathname.startsWith("/assets/") || pathname.startsWith("/workers/") || extname(pathname);
+    if (assetLike) {
+      response.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }).end("Not found");
+      return;
+    }
+    file = join(distRoot, "index.html");
+  }
   const extension = extname(file).toLowerCase();
+  const fileStats = statSync(file);
   const immutable = /[\\/]assets[\\/].+-[A-Za-z0-9_-]{8,}\./.test(file);
-  response.writeHead(200, {
+  const pinnedRuntime = /[\\/]assets[\\/](?:mediapipe|models)[\\/]/.test(file);
+  const cacheControl = immutable
+    ? "public, max-age=31536000, immutable"
+    : pinnedRuntime
+      ? "public, max-age=86400, stale-while-revalidate=604800"
+      : "no-cache";
+  const acceptsGzip = /(?:^|,)\s*gzip\s*(?:,|$)/i.test(String(request.headers["accept-encoding"] ?? ""));
+  const precompressedFile = `${file}.gz`;
+  const usePrecompressedGzip = acceptsGzip && (extension === ".wasm" || extension === ".task") && existsSync(precompressedFile);
+  const useDynamicGzip = !usePrecompressedGzip && acceptsGzip && compressible.has(extension) && fileStats.size > 1024;
+  const responseStats = usePrecompressedGzip ? statSync(precompressedFile) : fileStats;
+  // Hashed assets are already immutable, while index/runtime files are
+  // intentionally revalidated. An ETag lets that revalidation return a tiny
+  // 304 instead of retransmitting the page on every phone refresh.
+  const etag = `"${fileStats.size.toString(16)}-${Math.trunc(fileStats.mtimeMs).toString(16)}${usePrecompressedGzip || useDynamicGzip ? "-gzip" : ""}"`;
+  const commonHeaders = {
     "content-type": mime[extension] ?? "application/octet-stream",
-    "cache-control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
-    "x-content-type-options": "nosniff"
-  });
+    "cache-control": cacheControl,
+    "content-security-policy": contentSecurityPolicy,
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    // Browser SpeechRecognition is an optional, user-initiated control in the
+    // call overlay. Keep it available to this origin while still denying
+    // every embedded/third-party origin and unrelated sensor.
+    "permissions-policy": "camera=(self), microphone=(self), geolocation=()",
+    "cross-origin-resource-policy": "same-origin",
+    "x-uncompressed-length": fileStats.size,
+    etag,
+    "last-modified": fileStats.mtime.toUTCString(),
+    ...(usePrecompressedGzip
+      ? { "content-encoding": "gzip", vary: "Accept-Encoding", "content-length": responseStats.size }
+      : useDynamicGzip
+        ? { "content-encoding": "gzip", vary: "Accept-Encoding" }
+        : { "content-length": fileStats.size })
+  };
+  const ifNoneMatch = String(request.headers["if-none-match"] ?? "");
+  if (ifNoneMatch.split(",").some((candidate) => candidate.trim() === "*" || candidate.trim() === etag)) {
+    const notModifiedHeaders = { ...commonHeaders };
+    delete notModifiedHeaders["content-length"];
+    response.writeHead(304, notModifiedHeaders);
+    response.end();
+    return;
+  }
+  response.writeHead(200, commonHeaders);
   if (request.method === "HEAD") response.end();
-  else createReadStream(file).pipe(response);
+  else if (usePrecompressedGzip) await pipeline(createReadStream(precompressedFile), response);
+  else if (useDynamicGzip) await pipeline(createReadStream(file), createGzip({ level: 6 }), response);
+  else await pipeline(createReadStream(file), response);
 }
 
 const vite = dev
@@ -68,6 +141,11 @@ const vite = dev
 
 const server = createServer((request, response) => {
   void (async () => {
+    response.setHeader("x-content-type-options", "nosniff");
+    response.setHeader("x-frame-options", "DENY");
+    response.setHeader("referrer-policy", "no-referrer");
+    response.setHeader("permissions-policy", "camera=(self), microphone=(self), geolocation=()");
+    if (await healthApi(request, response)) return;
     if (await speechApi(request, response)) return;
     if (await api(request, response)) return;
     if (vite) {
@@ -80,8 +158,12 @@ const server = createServer((request, response) => {
       });
       return;
     }
-    serveStatic(request, response);
+    await serveStatic(request, response);
   })().catch((error) => {
+    // A phone can leave the page while a large model is streaming. The
+    // pipeline then reports a premature close; there is no useful response to
+    // write and logging it as a server failure only obscures real faults.
+    if (response.destroyed || error?.code === "ERR_STREAM_PREMATURE_CLOSE") return;
     console.error(error);
     if (!response.headersSent) response.writeHead(500);
     response.end("Server error");
@@ -91,6 +173,11 @@ const server = createServer((request, response) => {
 server.listen(port, host, () => {
   console.log(`无界妆伴 ${dev ? "development" : "demo"} server: http://${host}:${port}`);
   console.log("小红书导入 API: POST /api/inspiration/import");
+  if (process.env.WUJIE_PREWARM_OCR !== "0") {
+    void warmOcr().then((ready) => {
+      console.log(ready ? "Local Chinese OCR worker warmed." : "Local Chinese OCR warm-up failed; it will retry on first import.");
+    });
+  }
 });
 
 async function shutdown() {

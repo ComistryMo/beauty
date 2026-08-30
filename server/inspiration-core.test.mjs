@@ -54,12 +54,84 @@ describe("controlled inspiration importer", () => {
     expect(result.ocr).toEqual([]);
   });
 
+  it("skips remote image downloads when public text already covers enough modules", async () => {
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes("/explore/")) return pageResponse({
+        noteId: "text-complete",
+        title: "完整文字教程",
+        desc: "少量气垫完成底妆。沿眉形画眉，再轻拍腮红并薄涂口红。",
+        imageList: [{ url: "https://sns-img-qc.xhscdn.com/unused.png" }]
+      });
+      throw new Error("remote image should not be requested");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await importInspiration({ url: "https://www.xiaohongshu.com/explore/text-complete" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.processing.remoteImageCount).toBe(0);
+    expect(result.source.methods).toEqual(["public_text"]);
+  });
+
   it("blocks a redirect away from the platform allowlist", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(null, {
       status: 302,
       headers: { location: "http://127.0.0.1/private" }
     })));
     await expect(importInspiration({ url: "http://xhslink.cn/o/demo" })).rejects.toMatchObject({ code: "UNSAFE_REDIRECT" });
+  });
+
+  it("continues with user text when the public page cannot be fetched", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new TypeError("network unavailable");
+    }));
+    const result = await importInspiration({
+      url: "https://xhslink.cn/o/demo",
+      userText: "先少量气垫完成底妆，再画眉、轻拍腮红，最后薄涂口红。"
+    });
+    expect(result.source.pageStatus).toBe("unavailable");
+    expect(result.source.methods).toEqual(["user_text"]);
+    expect(result.topics.map((topic) => topic.id)).toEqual(["base", "brow", "blush", "lip"]);
+    expect(result.topics.every((topic) => topic.evidenceIds.includes("user-text"))).toBe(true);
+    expect(result.warnings[0]).toContain("已继续使用你提供的文字或截图");
+  });
+
+  it("supports text-only import when the user cannot provide a platform link", async () => {
+    const result = await importInspiration({
+      userText: "少量气垫完成底妆，再画眉、轻拍腮红，最后薄涂口红。"
+    });
+    expect(result.source.pageStatus).toBe("unavailable");
+    expect(result.source.pageMessage).toContain("未提供公开链接");
+    expect(result.source.canonicalUrl).toMatch(/^urn:wujie:inspiration:/);
+    expect(result.source.methods).toEqual(["user_text"]);
+    expect(result.topics.map((topic) => topic.id)).toEqual(["base", "brow", "blush", "lip"]);
+  });
+
+  it("requires at least one source of evidence", async () => {
+    await expect(importInspiration({})).rejects.toMatchObject({ code: "MISSING_EVIDENCE" });
+  });
+
+  it("still fails if the page is unavailable and the user supplied no fallback evidence", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new TypeError("network unavailable");
+    }));
+    await expect(importInspiration({ url: "https://xhslink.cn/o/demo" }))
+      .rejects.toThrow("network unavailable");
+  });
+
+  it("does not continue to OCR or LLM after the caller cancels", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn((_url, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = importInspiration({
+      url: "https://xhslink.cn/o/demo",
+      userText: "少量气垫完成底妆，再画眉、腮红和口红。",
+      useLlm: true,
+      signal: controller.signal
+    });
+    controller.abort(new Error("test cancellation"));
+    await expect(pending).rejects.toThrow("test cancellation");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("starts remote image downloads concurrently and blocks redirects away from the image allowlist", async () => {
