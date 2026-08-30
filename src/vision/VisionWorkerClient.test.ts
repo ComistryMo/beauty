@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { VisionWorkerToMain } from "../domain/types";
-import { HAND_INIT_IDLE_TIMEOUT_MS, VisionWorkerClient } from "./VisionWorkerClient";
+import {
+  FIRST_FRAME_TIMEOUT_MS,
+  FRAME_TIMEOUT_MS,
+  HAND_INIT_IDLE_TIMEOUT_MS,
+  VisionWorkerClient
+} from "./VisionWorkerClient";
 
 class FakeWorker {
   static latest?: FakeWorker;
@@ -416,6 +421,60 @@ describe("VisionWorkerClient protocol", () => {
     });
     expect(callbacks.onMetrics.mock.calls[0][0].faceLatencyP95Ms).toBeGreaterThanOrEqual(0);
     expect(callbacks.onMetrics.mock.calls[0][0].faceLatencyP95Ms).toBeLessThan(1_000);
+    client.dispose();
+  });
+
+  it("allows one slow warm-up frame then restores the strict frame timeout", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "face",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+
+    const firstCapturedAt = performance.now();
+    expect(client.process({ close: vi.fn() } as unknown as ImageBitmap, firstCapturedAt)).toBe(true);
+    vi.advanceTimersByTime(FIRST_FRAME_TIMEOUT_MS - 1);
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    worker.emit(result(1, firstCapturedAt));
+
+    const secondCapturedAt = performance.now();
+    expect(client.process({ close: vi.fn() } as unknown as ImageBitmap, secondCapturedAt)).toBe(true);
+    vi.advanceTimersByTime(FRAME_TIMEOUT_MS - 1);
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(callbacks.onError).toHaveBeenCalledWith(
+      "INTERNAL_STATE_ERROR",
+      false,
+      "单帧视觉分析超过 2 秒"
+    );
+    client.dispose();
+  });
+
+  it("reports the wider first-frame warm-up timeout accurately", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    worker.emit({
+      type: "READY",
+      sessionId: "session-a",
+      component: "face",
+      delegate: "CPU",
+      packageVersion: "1.0.1"
+    });
+
+    expect(client.process({ close: vi.fn() } as unknown as ImageBitmap, performance.now())).toBe(true);
+    vi.advanceTimersByTime(FIRST_FRAME_TIMEOUT_MS);
+
+    expect(callbacks.onError).toHaveBeenCalledWith(
+      "INTERNAL_STATE_ERROR",
+      false,
+      "首次视觉分析预热超过 6 秒"
+    );
     client.dispose();
   });
 });

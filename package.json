@@ -17,6 +17,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "perf:smoke": "npm run build:share && node scripts/perf-smoke.mjs",
     "verify:inspiration": "npm run typecheck && vitest run src/domain/inspiration.test.ts server/inspiration-api.test.mjs server/inspiration-core.test.mjs server/minimax-client.test.mjs && npm run build",
     "typecheck": "tsc -b --pretty false",
     "verify:assets": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\verify-assets.ps1",

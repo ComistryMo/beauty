@@ -21,10 +21,11 @@ export interface CaptureDimensions {
 }
 
 /**
- * Fits a camera frame inside the inference budget without changing its aspect
- * ratio. The same ratio is later used by CameraStage's `object-fit: contain`
- * video and normalized-landmark canvas transform, so overlays stay aligned for
- * 4:3 and portrait cameras as well as 16:9 cameras.
+ * Fits a camera frame inside an orientation-aware inference pixel budget
+ * without changing its aspect ratio. The same ratio is later used by
+ * CameraStage's `object-fit: contain` video and normalized-landmark canvas
+ * transform, so overlays stay aligned for 4:3 and portrait cameras as well as
+ * 16:9 cameras.
  */
 export function fitCaptureDimensions(
   sourceWidth: number,
@@ -44,10 +45,17 @@ export function fitCaptureDimensions(
   ) {
     throw new RangeError("Capture dimensions must be positive finite numbers");
   }
-  const scale = Math.min(maxWidth / sourceWidth, maxHeight / sourceHeight);
+  // The profiles describe a landscape pixel budget (for example 640x360),
+  // not a fixed screen orientation. Rotate that budget for a portrait camera
+  // so an iPhone does not throw away most of the horizontal face detail while
+  // still keeping the exact same worst-case pixel count.
+  const rotateBudget = sourceHeight > sourceWidth && maxWidth > maxHeight;
+  const budgetWidth = rotateBudget ? maxHeight : maxWidth;
+  const budgetHeight = rotateBudget ? maxWidth : maxHeight;
+  const scale = Math.min(budgetWidth / sourceWidth, budgetHeight / sourceHeight);
   return {
-    width: Math.max(1, Math.min(maxWidth, Math.round(sourceWidth * scale))),
-    height: Math.max(1, Math.min(maxHeight, Math.round(sourceHeight * scale)))
+    width: Math.max(1, Math.min(budgetWidth, Math.round(sourceWidth * scale))),
+    height: Math.max(1, Math.min(budgetHeight, Math.round(sourceHeight * scale)))
   };
 }
 
@@ -145,6 +153,11 @@ export class FramePump {
     if (!this.running) return;
     const selected = profile[this.quality];
     if (!selected.fps || this.capturePending || this.client.busy || this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+    // WebKit can briefly report HAVE_CURRENT_DATA before metadata dimensions
+    // become non-zero. Waiting for the next video callback avoids counting
+    // that normal startup state as three capture failures and degrading the
+    // whole session to the static tutorial.
+    if (this.video.videoWidth < 1 || this.video.videoHeight < 1) return;
     if (now - this.lastCaptureAt < 1000 / selected.fps) return;
     this.lastCaptureAt = now;
     this.capturePending = true;

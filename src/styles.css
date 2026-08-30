@@ -1111,6 +1111,25 @@ select {
   font-weight: 900;
 }
 
+.camera-analysis-status {
+  position: absolute;
+  z-index: 3;
+  inset: auto auto 0.75rem 50%;
+  width: max-content;
+  max-width: calc(100% - 1.5rem);
+  padding: 0.55rem 0.8rem;
+  transform: translateX(-50%);
+  border: 1px solid rgb(255 255 255 / 55%);
+  border-radius: 999px;
+  color: white;
+  background: rgb(29 22 26 / 86%);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 24%);
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+}
+
 .camera-equivalent {
   margin: 0.65rem 0 0;
   color: #f6eaf0;
@@ -1856,6 +1875,13 @@ select {
     display: none;
   }
 
+  .camera-analysis-status {
+    inset-block-end: 0.5rem;
+    max-width: calc(100% - 1rem);
+    padding: 0.4rem 0.65rem;
+    font-size: 0.9rem;
+  }
+
   .camera-size-controls {
     grid-template-columns: auto minmax(5rem, 1fr) auto;
     border-radius: 1rem;
@@ -2042,6 +2068,10 @@ select {
   .text-button,
   .shortcut-hint,
   .camera-status {
+    display: none !important;
+  }
+
+  .camera-analysis-status {
     display: none !important;
   }
 

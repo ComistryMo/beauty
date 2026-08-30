@@ -44,9 +44,10 @@ const mime = {
 };
 
 const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
-// Vision WASM files are precompressed by build:share. Serving those ready-made
-// files removes about 8 MB from a cold mobile download without spending CPU on
-// every request. Other text formats remain cheap enough to compress on demand.
+// Release assets are precompressed by the build. Serving ready-made gzip keeps
+// large MediaPipe bootstrap scripts from spending hundreds of milliseconds in
+// createGzip on every phone request. Dynamic gzip remains a development/legacy
+// fallback when an older dist directory has no matching sidecar.
 const compressible = new Set([".css", ".html", ".js", ".json", ".svg"]);
 
 async function serveStatic(request, response) {
@@ -88,7 +89,7 @@ async function serveStatic(request, response) {
       : "no-cache";
   const acceptsGzip = /(?:^|,)\s*gzip\s*(?:,|$)/i.test(String(request.headers["accept-encoding"] ?? ""));
   const precompressedFile = `${file}.gz`;
-  const usePrecompressedGzip = acceptsGzip && (extension === ".wasm" || extension === ".task") && existsSync(precompressedFile);
+  const usePrecompressedGzip = acceptsGzip && existsSync(precompressedFile);
   const useDynamicGzip = !usePrecompressedGzip && acceptsGzip && compressible.has(extension) && fileStats.size > 1024;
   const responseStats = usePrecompressedGzip ? statSync(precompressedFile) : fileStats;
   // Hashed assets are already immutable, while index/runtime files are

@@ -28,6 +28,7 @@ interface CameraStageProps {
   gestureEnabled: boolean;
   showPreflightGuide?: boolean;
   paused?: boolean;
+  analysisStatus?: string;
   cameraLabel: string;
 }
 
@@ -68,6 +69,7 @@ const CameraStage = forwardRef<HTMLVideoElement, CameraStageProps>(function Came
     gestureEnabled,
     showPreflightGuide = false,
     paused = false,
+    analysisStatus,
     cameraLabel
   },
   videoRef
@@ -340,6 +342,11 @@ const CameraStage = forwardRef<HTMLVideoElement, CameraStageProps>(function Came
           <span className="camera-dot" aria-hidden="true" /> 摄像头使用中
           <span className="camera-status-detail" aria-hidden="true"> · 画面仅在本机内存处理</span>
         </div>
+        {analysisStatus && !paused && (
+          <div className="camera-analysis-status" role="status" aria-live="polite" aria-atomic="true">
+            {analysisStatus}
+          </div>
+        )}
         {paused && <div className="camera-paused">分析已暂停</div>}
       </div>
       <div className="camera-size-controls">

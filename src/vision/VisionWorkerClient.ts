@@ -13,6 +13,12 @@ import { VisionWatchdog } from "./watchdog";
 // every Hand download/initialization progress event renews it. A timeout must
 // only disable the optional Hand path, never restart the working Face path.
 export const HAND_INIT_IDLE_TIMEOUT_MS = 45_000;
+// MediaPipe may JIT/compile additional kernels on the first real video frame,
+// especially on iOS after a cold WASM load. Give only that warm-up frame a
+// wider allowance; every subsequent frame keeps the strict stuck-worker
+// timeout so a live session still fails fast.
+export const FIRST_FRAME_TIMEOUT_MS = 6_000;
+export const FRAME_TIMEOUT_MS = 2_000;
 
 export interface VisionClientCallbacks {
   onReady(component: "face" | "hand", delegate: "GPU" | "CPU"): void;
@@ -48,6 +54,7 @@ export class VisionWorkerClient {
   private handInitializationPending = false;
   private handReady = false;
   private handsRequested = false;
+  private receivedFirstResult = false;
   private handInitializationTimeoutId?: number;
   private disposed = true;
   private callbacks: VisionClientCallbacks;
@@ -72,7 +79,9 @@ export class VisionWorkerClient {
         false,
         kind === "init"
           ? "本地分析连续 75 秒没有进展"
-          : "单帧视觉分析超过 2 秒"
+          : this.receivedFirstResult
+            ? "单帧视觉分析超过 2 秒"
+            : "首次视觉分析预热超过 6 秒"
       );
     });
   }
@@ -89,6 +98,7 @@ export class VisionWorkerClient {
     this.handInitializationPending = false;
     this.handReady = false;
     this.handsRequested = false;
+    this.receivedFirstResult = false;
     this.disposed = false;
     this.watchdog.armInit();
     const worker = new Worker(this.assets.worker);
@@ -137,7 +147,7 @@ export class VisionWorkerClient {
     };
     try {
       this.worker.postMessage(message, [frame]);
-      this.watchdog.armFrame();
+      this.watchdog.armFrame(this.receivedFirstResult ? FRAME_TIMEOUT_MS : FIRST_FRAME_TIMEOUT_MS);
       return true;
     } catch (error) {
       this.inFlight = false;
@@ -181,6 +191,7 @@ export class VisionWorkerClient {
       this.handInitializationPending = false;
       this.handReady = false;
       this.handsRequested = false;
+      this.receivedFirstResult = false;
       return;
     }
     const worker = this.worker;
@@ -200,6 +211,7 @@ export class VisionWorkerClient {
     this.handInitializationPending = false;
     this.handReady = false;
     this.handsRequested = false;
+    this.receivedFirstResult = false;
   }
 
   private post(message: MainToVisionWorker): void {
@@ -230,6 +242,7 @@ export class VisionWorkerClient {
       case "VISION_RESULT":
         this.watchdog.markResult();
         this.inFlight = false;
+        this.receivedFirstResult = true;
         {
           // capturedAtMs originates on this main thread. Normalize completion
           // here too; Worker performance clocks must not be compared directly

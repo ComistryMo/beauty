@@ -29,4 +29,21 @@ describe("CameraStage", () => {
       "portrait"
     );
   });
+
+  it("exposes Hand preparation without hiding the usable mirror", () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const { container } = render(
+      <CameraStage
+        snapshot={{ sourceWidth: 640, sourceHeight: 360 }}
+        zones={[]}
+        guidance={{ activeZoneIds: [], observedZoneIds: [], message: "" }}
+        gesture={{ phase: "idle", progress: 0 }}
+        gestureEnabled={false}
+        analysisStatus="手势准备中 · 位置提示稍候，按钮可用"
+        cameraLabel="测试镜面"
+      />
+    );
+
+    expect(container.querySelector(".camera-analysis-status")).toHaveTextContent("手势准备中");
+  });
 });

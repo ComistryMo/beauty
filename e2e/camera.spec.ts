@@ -3,11 +3,22 @@ import { expect, test } from "@playwright/test";
 test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", async ({ page }) => {
   test.setTimeout(90_000);
 
+  let workerRequestedAt = Number.POSITIVE_INFINITY;
+  let cameraPermissionResolvedAt = Number.POSITIVE_INFINITY;
+  await page.exposeFunction("__markCameraPermissionResolved", () => {
+    cameraPermissionResolvedAt = Date.now();
+  });
+
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
       value: {
         getUserMedia: async () => {
+          // Simulate a real user reading the native permission sheet. Model
+          // loading should already be in flight during this wait.
+          await new Promise((resolve) => window.setTimeout(resolve, 1_200));
+          await (window as Window & { __markCameraPermissionResolved(): Promise<void> })
+            .__markCameraPermissionResolved();
           const canvas = document.createElement("canvas");
           canvas.width = 640;
           canvas.height = 480;
@@ -48,6 +59,7 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   const offOriginRequests: string[] = [];
   page.on("request", (request) => {
     const url = new URL(request.url());
+    if (url.pathname.endsWith("/workers/cv.worker.js")) workerRequestedAt = Math.min(workerRequestedAt, Date.now());
     if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
   });
 
@@ -85,6 +97,7 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   await Promise.all([faceModel, wasm]);
   const preflightHeading = page.getByRole("heading", { level: 1, name: "调整画面" });
   await expect(preflightHeading).toBeVisible({ timeout: 60_000 });
+  expect(workerRequestedAt).toBeLessThan(cameraPermissionResolvedAt);
   // Direct camera entry from the landing page is not an assistant call; the
   // call-only floating control must not appear until the user explicitly
   // starts the phone-style assistant flow.
@@ -111,21 +124,34 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   await page.getByRole("button", { name: "恢复" }).click();
   await expect.poll(async () => (await cameraStage.boundingBox())!.height).toBeGreaterThan(defaultStageHeight - 2);
 
-  await page.getByRole("button", { name: /继续$/ }).click();
-  const routineHeading = page.getByRole("heading", { level: 1, name: "自然气色妆" });
-  await expect(routineHeading).toBeVisible();
-  await expect(routineHeading).toBeFocused();
-
+  // The Hand model now preloads during the routine intro so the first guided
+  // step does not freeze. Register before leaving precheck to observe that
+  // low-priority warm-up request without a race.
+  await page.route("**/assets/models/hand_landmarker.task", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await route.continue();
+  });
+  const handRequest = page.waitForRequest(
+    (request) => request.url().endsWith("/assets/models/hand_landmarker.task"),
+    { timeout: 60_000 }
+  );
   const handModel = page.waitForResponse(
     (response) => response.url().endsWith("/assets/models/hand_landmarker.task") && response.ok(),
     { timeout: 60_000 }
   );
+  await page.getByRole("button", { name: /继续$/ }).click();
+  await handRequest;
+  const routineHeading = page.getByRole("heading", { level: 1, name: "自然气色妆" });
+  await expect(routineHeading).toBeVisible();
+  await expect(routineHeading).toBeFocused();
+  await expect(page.locator(".camera-analysis-status")).toContainText(/手势.*按钮可用/);
+
   await page.getByRole("checkbox", { name: /张掌进入下一步/ }).check();
   await page.getByRole("button", { name: "开始六步教程" }).click();
   await handModel;
   await expect(page.getByRole("heading", { level: 1, name: /准备与安全/ })).toBeFocused();
   await page.evaluate(() => (window as Window & { __setTestCameraDark(): void }).__setTestCameraDark());
-  await expect(page.getByText(/画面建议：.*按钮继续/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".feedback-card p").filter({ hasText: /画面建议：.*按钮继续/ })).toBeVisible({ timeout: 15_000 });
   const guideGestureToggle = page.getByRole("checkbox", { name: /张掌进入下一步/ });
   await guideGestureToggle.uncheck();
   await expect(guideGestureToggle).not.toBeChecked();

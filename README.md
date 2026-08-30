@@ -194,7 +194,10 @@ npm run typecheck
 npm test
 npm run build
 npm run preview
+npm run perf:smoke
 ```
+
+`perf:smoke` 会生成与 `share:team` 一致的无源码映射发布包，临时启动本地生产服务，并实际请求首页、Worker、WASM、Face/Hand 模型；它会检查预生成 gzip、缓存、CSP、ETag/304 和传输体积。发布构建会同时预压缩模型、WASM、JS、CSS 与 HTML，避免队友请求时由电脑临时压缩大脚本。该命令用于发现部署退化，不替代 iPhone/Android 真机帧率与温度测试。
 
 端到端测试按产品基线配置为本机 Chrome Stable；先确认 Chrome 已安装，再运行：
 
@@ -216,7 +219,7 @@ npm run test:e2e
 - `public/assets/models/face_landmarker.task`
 - `public/assets/models/hand_landmarker.task`
 
-浏览器不会在首次实时指导中下载全部 35.1 MB：只加载适合当前设备的一个 WASM 变体和 Face 模型；Hand 模型仅在步骤需要手部能力时按需加载。`build:share` 还会为 WASM 和 `.task` 生成预压缩副本，生产服务器按浏览器能力发送 gzip，原始文件与清单哈希不变。
+浏览器不会在首次实时指导中下载全部 35.1 MB：只加载适合当前设备的一个 WASM 变体和 Face 模型；启用免触控手势时，Hand 模型会在妆容说明页提前加载，避免进入第一步后突然停顿，没有进入实时教程则不会加载。准备期间镜面底部会明确提示“位置提示稍候、按钮可用”，不会把暂时停顿伪装成检测结果。`build:share` 会为视觉资源及前端文本资源生成预压缩副本，生产服务器按浏览器能力发送 gzip，原始文件与清单哈希不变。
 
 版本、官方来源、字节数和完整 SHA-256 记录在 `public/assets-manifest.json`。每次替换依赖、模型、发布包或从其他机器复制项目后，都应运行：
 
@@ -243,6 +246,8 @@ npm run verify:assets
 ## 浏览器与性能降级
 
 Chrome Stable 是首要支持环境，Safari 为次级目标；其他浏览器仅作尽力兼容。浏览器需要支持 `getUserMedia`、Web Worker、WebAssembly、Canvas、`createImageBitmap` 和必要的视频帧能力。硬件、驱动、浏览器节流、光线与设备温度都会影响结果，因此不承诺毫米级精度或固定帧率。
+
+点击开启镜头后，相机授权与本地 Face 模型加载会并行进行；只有两者都就绪才进入画面预检。竖屏摄像头会旋转 640×360 的推理像素预算，在不提高最大像素数的前提下保留更多眉眼和唇部横向细节。冷启动后的首个推理帧允许 6 秒完成内核预热，后续帧仍以 2 秒超时识别真正卡死的 Worker。
 
 运行压力过高时，预期按能力逐级降级：
 

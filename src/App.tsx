@@ -178,6 +178,7 @@ export default function App() {
   const [workerEpoch, setWorkerEpoch] = useState(0);
   const [visionLoadingSeconds, setVisionLoadingSeconds] = useState(0);
   const [visionLoadProgress, setVisionLoadProgress] = useState<VisionLoadProgress>();
+  const [handPreparing, setHandPreparing] = useState(false);
   const [visionRetryCount, setVisionRetryCount] = useState(0);
   const [networkOnline, setNetworkOnline] = useState(() => navigator.onLine);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
@@ -222,6 +223,8 @@ export default function App() {
   const faceInferenceErrorsRef = useRef(0);
   const stepEnteredAtRef = useRef(performance.now());
   const faceReadyRef = useRef(false);
+  const handPreloadedRef = useRef(false);
+  const handPreparingRef = useRef(false);
   const lastSpokenKeyRef = useRef("");
   const guideSpeechGenerationRef = useRef(0);
   const speechStatusRef = useRef<SpeechStatus>(EMPTY_SPEECH_STATUS);
@@ -364,6 +367,9 @@ export default function App() {
       workerRef.current?.dispose();
       workerRef.current = undefined;
       faceReadyRef.current = false;
+      handPreloadedRef.current = false;
+      handPreparingRef.current = false;
+      if (mountedRef.current) setHandPreparing(false);
       setVisionLoadProgress(undefined);
       faceInferenceErrorsRef.current = 0;
       cameraRef.current.stop();
@@ -615,6 +621,9 @@ export default function App() {
     snapshotRef.current = nextSnapshot;
     setSnapshot(nextSnapshot);
     setGesture(initialGestureState);
+    handPreparingRef.current = false;
+    setHandPreparing(false);
+    setVisionLoadProgress((current) => current?.resource === "hand" ? undefined : current);
     setGuidance({
       activeZoneIds: [],
       observedZoneIds: [],
@@ -659,6 +668,9 @@ export default function App() {
         return;
       }
       if (code === "HAND_MODEL_INIT_FAILED" || code === "HAND_INFERENCE_FAILED") {
+        handPreparingRef.current = false;
+        setHandPreparing(false);
+        setVisionLoadProgress((current) => current?.resource === "hand" ? undefined : current);
         const notice = "手部提示暂时不可用，已保留人脸引导和全部按钮控制。";
         dispatch({ type: "SET_QUALITY", quality: "face_only", notice });
         performanceRef.current = new PerformanceGovernor("face_only");
@@ -714,7 +726,11 @@ export default function App() {
       framePumpRef.current = undefined;
       workerRef.current?.dispose();
       faceReadyRef.current = false;
-      const client = new VisionWorkerClient({
+      handPreloadedRef.current = false;
+      handPreparingRef.current = false;
+      setHandPreparing(false);
+      let client: VisionWorkerClient;
+      client = new VisionWorkerClient({
         onReady: (component) => {
           if (sessionId !== activeSessionRef.current) return;
           if (component === "face") {
@@ -722,7 +738,7 @@ export default function App() {
             setVisionLoadProgress(undefined);
             dispatch({ type: "VISION_FACE_READY" });
             const current = stateRef.current;
-            if (current.phase === "cameraStarting") {
+            if (current.phase === "cameraStarting" && current.cameraStatus === "active") {
               dispatch({
                 type: "ENTER_PRECHECK",
                 returnPhase: current.afterPrecheckPhase
@@ -730,7 +746,15 @@ export default function App() {
             }
             setWorkerEpoch((value) => value + 1);
           } else {
+            handPreloadedRef.current = true;
+            handPreparingRef.current = false;
+            setHandPreparing(false);
+            setVisionLoadProgress((current) => current?.resource === "hand" ? undefined : current);
             dispatch({ type: "VISION_HAND_READY" });
+            // Routine-intro preloading should compile/cache the Hand model,
+            // not spend battery running Hand inference while the user is only
+            // reading. The guiding-phase effect re-enables it instantly.
+            if (stateRef.current.phase !== "guiding") client.enableHands(false);
           }
         },
         onResult: handleVisionResult,
@@ -782,6 +806,9 @@ export default function App() {
       workerRef.current?.dispose();
       workerRef.current = undefined;
       faceReadyRef.current = false;
+      handPreloadedRef.current = false;
+      handPreparingRef.current = false;
+      setHandPreparing(false);
       uiFrameMonitorRef.current.stop();
       resetVisionView();
       dispatch({ type: "USE_MIRROR_FALLBACK", reason });
@@ -836,7 +863,7 @@ export default function App() {
         updateCallTurns([createConversationTurn("assistant", message)]);
         speakCallText(message);
       }
-      const nextStream = await cameraRef.current.request(() => {
+      const cameraRequest = cameraRef.current.request(() => {
         if (sessionId !== activeSessionRef.current) return;
         cleanupRef.current();
         const message = "摄像头连接中断了。你可以检查浏览器权限或相机占用后重试，也可以继续使用无相机教程。";
@@ -850,21 +877,37 @@ export default function App() {
           dispatch({ type: "RESET", notice: message });
         }
       });
+      // Invoke getUserMedia first so the native permission sheet stays tied
+      // to this direct user gesture, then start the local model in the same
+      // turn. Permission waiting and model initialization now overlap instead
+      // of making first-time users pay both delays in sequence. A denied or
+      // cancelled request disposes this speculative Worker in the catch path.
+      if (capability.visionAvailable) {
+        startWorkerRef.current(sessionId, true);
+      }
+      const nextStream = await cameraRequest;
       if (sessionId !== activeSessionRef.current || !mountedRef.current) {
         nextStream.getTracks().forEach((track) => track.stop());
         return false;
       }
+      if (capability.visionAvailable) uiFrameMonitorRef.current.start();
       setStream(nextStream);
       dispatch({ type: "CAMERA_GRANTED" });
+      // Face can finish warming while the native permission sheet is open.
+      // Enter precheck only after both resources are ready; otherwise a blank
+      // CameraStage could replace the permission/loading screen.
+      if (faceReadyRef.current && stateRef.current.phase === "cameraStarting") {
+        dispatch({
+          type: "ENTER_PRECHECK",
+          returnPhase: stateRef.current.afterPrecheckPhase
+        });
+      }
       if (fromAssistantCall) {
         const message = "镜面已打开。现在我会只给你位置和节奏建议，不评价妆效；准备好后我们继续。";
         updateCallTurns([createConversationTurn("assistant", message)]);
         speakCallText(message);
       }
-      if (capability.visionAvailable) {
-        uiFrameMonitorRef.current.start();
-        startWorkerRef.current(sessionId, true);
-      } else {
+      if (!capability.visionAvailable) {
         enterMirrorFallbackRef.current(
           `当前 Safari 缺少 ${capability.missingVisionFeatures.join("、")}；已保留实时镜面并切换为按钮教程。`
         );
@@ -1448,12 +1491,25 @@ export default function App() {
     const client = workerRef.current;
     if (!client || state.mode !== "camera" || !faceReadyRef.current) return;
     const guidePhase = state.phase === "guiding";
-    const needsHands =
+    const guideNeedsHands =
       state.qualityLevel === "preferred" &&
       guidePhase &&
       (state.gestureEnabled || currentStep.handTracking === "optional");
-    client.enableHands(needsHands);
-    if (!needsHands) {
+    const shouldPreloadHands =
+      state.qualityLevel === "preferred" &&
+      state.phase === "routineIntro" &&
+      state.gestureEnabled &&
+      !handPreloadedRef.current;
+    const needsHandCapability = guideNeedsHands || shouldPreloadHands;
+    if (needsHandCapability && !handPreloadedRef.current && !handPreparingRef.current) {
+      handPreparingRef.current = true;
+      setHandPreparing(true);
+    } else if (!needsHandCapability && handPreparingRef.current) {
+      handPreparingRef.current = false;
+      setHandPreparing(false);
+    }
+    client.enableHands(needsHandCapability);
+    if (!guideNeedsHands) {
       gestureRef.current = initialGestureState;
       setGesture(initialGestureState);
     }
@@ -1831,6 +1887,11 @@ export default function App() {
       : initialGestureState;
     gestureRef.current = nextGesture;
     setGesture(nextGesture);
+    if (!enabled) {
+      handPreparingRef.current = false;
+      setHandPreparing(false);
+      setVisionLoadProgress((current) => current?.resource === "hand" ? undefined : current);
+    }
     dispatch({ type: "SET_GESTURE", enabled });
   };
   const setFontScale = (scale: typeof state.fontScale) => dispatch({ type: "SET_FONT_SCALE", scale });
@@ -1857,6 +1918,13 @@ export default function App() {
     }
   }, [aiSpeechAvailable, availableAiPersonasKey, cloudSpeechStatus.configLoaded, invalidateSpeech, state.speechProvider]);
   const speechPlaybackAvailable = speechStatus.localChineseVoice || (state.speechProvider === "minimax" && aiSpeechAvailable);
+  const handPreparationStatus = handPreparing
+    ? visionLoadProgress?.resource === "hand" && visionLoadProgress.stage === "retrying"
+      ? "手势资源重试中 · 按钮可用"
+      : visionLoadProgress?.resource === "hand" && visionLoadProgress.stage === "initializing"
+        ? "正在本机初始化手势 · 按钮可用"
+        : "手势准备中 · 位置提示稍候，按钮可用"
+    : undefined;
   const startRoutine = async () => {
     if (state.ttsEnabled && state.speechProvider === "minimax") await cloudSpeechRef.current?.unlock();
     dispatch({ type: "START_ROUTINE" });
@@ -2022,6 +2090,7 @@ export default function App() {
             }
             showPreflightGuide={displayPhase === "precheck"}
             paused={displayPhase === "paused" || state.phase === "exiting"}
+            analysisStatus={handPreparationStatus}
             cameraLabel="前置摄像头实时镜面；视频左右镜像显示"
           />
           {callView === "camera" && (

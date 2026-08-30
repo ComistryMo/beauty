@@ -29,9 +29,9 @@ function fakeClient() {
 }
 
 describe("FramePump lifecycle", () => {
-  it("fits 4:3 and portrait input inside the capture box without distortion", () => {
+  it("fits landscape and portrait input in the rotated pixel budget without distortion", () => {
     expect(fitCaptureDimensions(640, 480, 640, 360)).toEqual({ width: 480, height: 360 });
-    expect(fitCaptureDimensions(720, 1280, 640, 360)).toEqual({ width: 203, height: 360 });
+    expect(fitCaptureDimensions(720, 1280, 640, 360)).toEqual({ width: 360, height: 640 });
     expect(fitCaptureDimensions(1920, 1080, 640, 360)).toEqual({ width: 640, height: 360 });
   });
 
@@ -75,8 +75,25 @@ describe("FramePump lifecycle", () => {
       0,
       720,
       1280,
-      { resizeWidth: 203, resizeHeight: 360, resizeQuality: "low" }
+      { resizeWidth: 360, resizeHeight: 640, resizeQuality: "low" }
     );
+  });
+
+  it("waits for Safari metadata dimensions without counting a capture failure", async () => {
+    const video = fakeVideo(0, 0);
+    const client = fakeClient();
+    const captureFailure = vi.fn();
+    const createBitmap = vi.fn();
+    vi.stubGlobal("createImageBitmap", createBitmap);
+    const pump = new FramePump(video.video, client, "preferred", captureFailure);
+
+    pump.start();
+    video.fire(1_000);
+    await Promise.resolve();
+
+    expect(createBitmap).not.toHaveBeenCalled();
+    expect(client.process).not.toHaveBeenCalled();
+    expect(captureFailure).not.toHaveBeenCalled();
   });
 
   it("tries the resize-only overload before a full-resolution fallback", async () => {
