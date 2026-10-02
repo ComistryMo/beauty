@@ -23,7 +23,7 @@ export default defineConfig(({ mode }) => ({
     // Team sharing should not expose a megabyte of original TypeScript source
     // to every test phone. Keep maps for normal local builds and omit them from
     // the private HTTPS share artifact.
-    sourcemap: mode !== "share"
+    sourcemap: !["share", "release"].includes(mode)
   },
   preview: {
     // The preview listens on loopback only. Tailscale Serve forwards requests

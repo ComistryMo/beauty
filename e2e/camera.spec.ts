@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", async ({ page }) => {
+test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", async ({ page, baseURL }) => {
   test.setTimeout(90_000);
 
   let workerRequestedAt = Number.POSITIVE_INFINITY;
@@ -60,7 +60,7 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (url.pathname.endsWith("/workers/cv.worker.js")) workerRequestedAt = Math.min(workerRequestedAt, Date.now());
-    if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
+    if (url.origin !== new URL(baseURL!).origin) offOriginRequests.push(request.url());
   });
 
   // iPhone Safari is sensitive to leaving an acquired camera stream detached
@@ -81,7 +81,8 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   );
 
   await page.goto("/");
-  await page.getByRole("button", { name: "同意并开启镜子" }).click();
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await page.getByRole("button", { name: "可选：同意并开启实时镜面" }).click();
   // A warm browser/server cache can complete the transient loading screen
   // before the next assertion. Accept either observable download progress or
   // the completed preflight state; the response waits below still prove that
@@ -124,9 +125,9 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   await page.getByRole("button", { name: "恢复" }).click();
   await expect.poll(async () => (await cameraStage.boundingBox())!.height).toBeGreaterThan(defaultStageHeight - 2);
 
-  // The Hand model now preloads during the routine intro so the first guided
-  // step does not freeze. Register before leaving precheck to observe that
-  // low-priority warm-up request without a race.
+  // The Hand model is deliberately deferred until guidance actually needs it,
+  // so first-time users do not download another ~5.8 MB during onboarding.
+  // Register before leaving precheck so the request cannot race the test.
   await page.route("**/assets/models/hand_landmarker.task", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 3_000));
     await route.continue();
@@ -139,19 +140,24 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
     (response) => response.url().endsWith("/assets/models/hand_landmarker.task") && response.ok(),
     { timeout: 60_000 }
   );
+  const handsLoaded = Promise.all([handRequest, handModel]);
+  // A failed request wait must also observe the response wait's rejection so
+  // Playwright can retain the original failure and finish its trace archive.
+  void handsLoaded.catch(() => undefined);
   await page.getByRole("button", { name: /继续$/ }).click();
-  await handRequest;
   const routineHeading = page.getByRole("heading", { level: 1, name: "自然气色妆" });
   await expect(routineHeading).toBeVisible();
   await expect(routineHeading).toBeFocused();
-  await expect(page.locator(".camera-analysis-status")).toContainText(/手势.*按钮可用/);
 
-  await page.getByRole("checkbox", { name: /张掌进入下一步/ }).check();
+  const introGestureToggle = page.getByRole("checkbox", { name: /张掌进入下一步/ });
+  await expect(introGestureToggle).toBeEnabled();
+  await introGestureToggle.check();
   await page.getByRole("button", { name: "开始六步教程" }).click();
-  await handModel;
+  await handsLoaded;
   await expect(page.getByRole("heading", { level: 1, name: /准备与安全/ })).toBeFocused();
   await page.evaluate(() => (window as Window & { __setTestCameraDark(): void }).__setTestCameraDark());
   await expect(page.locator(".feedback-card p").filter({ hasText: /画面建议：.*按钮继续/ })).toBeVisible({ timeout: 15_000 });
+  await page.getByText("更多控制").click();
   const guideGestureToggle = page.getByRole("checkbox", { name: /张掌进入下一步/ });
   await guideGestureToggle.uncheck();
   await expect(guideGestureToggle).not.toBeChecked();
@@ -193,7 +199,7 @@ test("经典 Worker 可加载自托管模型，完成后立即停止摄像头", 
   for (const name of ["准备好了", "底妆完成", "眉妆完成", "腮红完成", "唇妆完成"]) {
     await page.getByRole("button", { name }).click();
   }
-  await page.getByRole("button", { name: "完成并关闭摄像头" }).click();
+  await page.getByRole("button", { name: "完成并关闭镜面" }).click();
   await expect(page.getByRole("heading", { name: "今天的自然气色妆已完成" })).toBeVisible();
 
   await expect
@@ -221,10 +227,11 @@ test("拒绝摄像头权限时说明原因并允许重试或使用无相机教�
   });
 
   await page.goto("/");
-  await page.getByRole("button", { name: "同意并开启镜子" }).click();
-  await expect(page.getByRole("heading", { level: 1, name: "无界妆伴" })).toBeVisible();
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await page.getByRole("button", { name: "可选：同意并开启实时镜面" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "今日妆容" })).toBeVisible();
   await expect(page.getByText(/摄像头权限未开启/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "同意并开启镜子" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "可选：同意并开启实时镜面" })).toBeEnabled();
   await expect(page.getByRole("button", { name: /不用摄像头/ })).toBeEnabled();
 });
 
@@ -257,8 +264,9 @@ test("缺少本地视觉 API 时仍保留实时镜面并进入按钮教程", asy
   });
 
   await page.goto("/");
-  await expect(page.getByRole("button", { name: "同意并开启镜子" })).toBeEnabled();
-  await page.getByRole("button", { name: "同意并开启镜子" }).click();
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await expect(page.getByRole("button", { name: "可选：同意并开启实时镜面" })).toBeEnabled();
+  await page.getByRole("button", { name: "可选：同意并开启实时镜面" }).click();
 
   await expect(page.getByRole("heading", { level: 1, name: "自然气色妆" })).toBeVisible();
   await expect(page.getByText(/已保留实时镜面并切换为按钮教程/)).toBeVisible();

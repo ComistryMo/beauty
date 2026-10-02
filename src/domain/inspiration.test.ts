@@ -3,7 +3,199 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { calculateScreenshotSize, checkInspirationLink, compileInspirationRoutine, extractMakeupSignals, prepareInspirationScreenshot, requestInspirationImport, validateInspirationAnalysis } from "./inspiration";
 import { naturalGlowRoutine, validateRoutine } from "./routine";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks() {
+  for (let index = 0; index < 12; index += 1) await Promise.resolve();
+}
+
+function observePreparation(file: File, signal: AbortSignal) {
+  const continueToUpload = vi.fn();
+  const settled = vi.fn();
+  const observed = prepareInspirationScreenshot(file, signal).then(continueToUpload).then(
+    () => settled("fulfilled"),
+    (error: unknown) => settled(error)
+  );
+  return { observed, settled, continueToUpload };
+}
+
+function expectCancelled(settled: ReturnType<typeof vi.fn>) {
+  expect.soft(settled).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("已取消本次导入") }));
+}
+
+describe("screenshot preparation cancellation", () => {
+  it.each(["resolve", "reject"])("settles before pending bitmap decode and handles its late %s", async (finish) => {
+    const controller = new AbortController();
+    const decoding = deferred<ImageBitmap>();
+    const close = vi.fn();
+    const bitmap = { width: 4_032, height: 3_024, close } as unknown as ImageBitmap;
+    vi.stubGlobal("createImageBitmap", vi.fn(() => decoding.promise));
+    const createElement = vi.spyOn(document, "createElement");
+    const file = new File(["photo"], "phone.jpg", { type: "image/jpeg" });
+    const result = observePreparation(file, controller.signal);
+    controller.abort();
+    await flushMicrotasks();
+    expectCancelled(result.settled);
+    expect(createElement).not.toHaveBeenCalled();
+
+    if (finish === "resolve") decoding.resolve(bitmap);
+    else decoding.reject(new Error("late bitmap decode failure"));
+    await result.observed;
+    await flushMicrotasks();
+    expect(close).toHaveBeenCalledTimes(finish === "resolve" ? 1 : 0);
+    expect(result.continueToUpload).not.toHaveBeenCalled();
+    expect(createElement).not.toHaveBeenCalled();
+  });
+
+  it("closes a bitmap when cancellation races with handing its decoded result to preparation", async () => {
+    const controller = new AbortController();
+    const decoding = deferred<ImageBitmap>();
+    const close = vi.fn();
+    vi.stubGlobal("createImageBitmap", vi.fn(() => decoding.promise));
+    const createElement = vi.spyOn(document, "createElement");
+    const result = observePreparation(new File(["photo"], "phone.jpg", { type: "image/jpeg" }), controller.signal);
+    decoding.resolve({ width: 4_032, height: 3_024, close } as unknown as ImageBitmap);
+    await Promise.resolve();
+    controller.abort();
+    await result.observed;
+    expectCancelled(result.settled);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(createElement).not.toHaveBeenCalled();
+    expect(result.continueToUpload).not.toHaveBeenCalled();
+  });
+
+  it.each(["resolve", "reject"])("releases a pending HTML image decode before its late %s", async (finish) => {
+    const controller = new AbortController();
+    const decoding = deferred<void>();
+    const revokeObjectURL = vi.fn();
+    class TestURL extends URL {
+      static createObjectURL = vi.fn(() => "blob:pending-decode");
+      static revokeObjectURL = revokeObjectURL;
+    }
+    const image = {
+      decoding: "", src: "", naturalWidth: 4_032, naturalHeight: 3_024,
+      onload: null, onerror: null,
+      decode: vi.fn(() => decoding.promise),
+      removeAttribute: vi.fn((name: string) => { if (name === "src") image.src = ""; })
+    };
+    vi.stubGlobal("createImageBitmap", undefined);
+    vi.stubGlobal("URL", TestURL);
+    vi.stubGlobal("Image", class { constructor() { return image; } });
+    const createElement = vi.spyOn(document, "createElement");
+    const result = observePreparation(new File(["photo"], "phone.jpg", { type: "image/jpeg" }), controller.signal);
+    controller.abort();
+    await flushMicrotasks();
+    expectCancelled(result.settled);
+    expect.soft(revokeObjectURL).toHaveBeenCalledWith("blob:pending-decode");
+    expect.soft(image.src).toBe("");
+
+    if (finish === "resolve") decoding.resolve();
+    else decoding.reject(new Error("late HTML image decode failure"));
+    await result.observed;
+    await flushMicrotasks();
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(createElement).not.toHaveBeenCalled();
+    expect(result.continueToUpload).not.toHaveBeenCalled();
+  });
+
+  it("detaches pending image load handlers and ignores late load events without decode()", async () => {
+    const controller = new AbortController();
+    const revokeObjectURL = vi.fn();
+    class TestURL extends URL {
+      static createObjectURL = vi.fn(() => "blob:pending-load");
+      static revokeObjectURL = revokeObjectURL;
+    }
+    const image = {
+      decoding: "", src: "", naturalWidth: 4_032, naturalHeight: 3_024,
+      onload: null as (() => void) | null, onerror: null as (() => void) | null,
+      removeAttribute: vi.fn((name: string) => { if (name === "src") image.src = ""; })
+    };
+    vi.stubGlobal("createImageBitmap", undefined);
+    vi.stubGlobal("URL", TestURL);
+    vi.stubGlobal("Image", class { constructor() { return image; } });
+    const createElement = vi.spyOn(document, "createElement");
+    const result = observePreparation(new File(["photo"], "phone.jpg", { type: "image/jpeg" }), controller.signal);
+    const lateLoad = image.onload;
+    controller.abort();
+    await flushMicrotasks();
+    expectCancelled(result.settled);
+    expect.soft(image.onload).toBeNull();
+    expect.soft(image.onerror).toBeNull();
+    expect.soft(image.src).toBe("");
+    expect.soft(revokeObjectURL).toHaveBeenCalledTimes(1);
+    lateLoad?.();
+    await result.observed;
+    expect(createElement).not.toHaveBeenCalled();
+    expect(result.continueToUpload).not.toHaveBeenCalled();
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["blob", "null"])("cancels pending canvas encoding without processing its late %s", async (finish) => {
+    const controller = new AbortController();
+    const close = vi.fn();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 4_032, height: 3_024, close })));
+    let completeEncoding!: BlobCallback;
+    const canvas = {
+      width: 0, height: 0,
+      getContext: vi.fn(() => ({ fillStyle: "", fillRect: vi.fn(), drawImage: vi.fn() })),
+      toBlob: vi.fn((callback: BlobCallback) => { completeEncoding = callback; })
+    };
+    vi.spyOn(document, "createElement").mockReturnValue(canvas as unknown as HTMLElement);
+    const lateBlob = new Blob(["jpeg"], { type: "image/jpeg" });
+    const arrayBuffer = vi.spyOn(lateBlob, "arrayBuffer");
+    const result = observePreparation(new File(["photo"], "phone.jpg", { type: "image/jpeg" }), controller.signal);
+    await flushMicrotasks();
+    expect(canvas.toBlob).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await flushMicrotasks();
+    expectCancelled(result.settled);
+    expect.soft(close).toHaveBeenCalledTimes(1);
+    expect.soft(canvas.width).toBe(0);
+    expect.soft(canvas.height).toBe(0);
+    completeEncoding(finish === "blob" ? lateBlob : null);
+    await result.observed;
+    expect(canvas.toBlob).toHaveBeenCalledTimes(1);
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(result.continueToUpload).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["resolve", "reject"])("cancels a pending payload read and ignores its late %s before base64", async (finish) => {
+    const controller = new AbortController();
+    const reading = deferred<ArrayBuffer>();
+    const close = vi.fn();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 800, height: 600, close })));
+    const file = new File(["photo"], "phone.jpg", { type: "image/jpeg" });
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer").mockReturnValue(reading.promise);
+    const encode = vi.spyOn(globalThis, "btoa");
+    const result = observePreparation(file, controller.signal);
+    await flushMicrotasks();
+    expect(arrayBuffer).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await flushMicrotasks();
+    expectCancelled(result.settled);
+    if (finish === "resolve") reading.resolve(new ArrayBuffer(8));
+    else reading.reject(new Error("late payload read failure"));
+    await result.observed;
+    await flushMicrotasks();
+    expect(encode).not.toHaveBeenCalled();
+    expect(result.continueToUpload).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("inspiration import safety boundary", () => {
   it("does not start a network request when cancellation already happened", async () => {
@@ -41,7 +233,7 @@ describe("inspiration import safety boundary", () => {
     expect(calculateScreenshotSize(800, 600)).toEqual({ width: 800, height: 600, resized: false });
   });
 
-  it("falls back to an HTML image decoder on iOS without createImageBitmap", async () => {
+  it.each(["missing", "rejecting"])("falls back to an HTML image decoder when createImageBitmap is %s", async (bitmapSupport) => {
     const originalBitmap = globalThis.createImageBitmap;
     const originalImage = globalThis.Image;
     const originalCreateObjectURL = URL.createObjectURL;
@@ -67,8 +259,12 @@ describe("inspiration import safety boundary", () => {
       height = this.naturalHeight;
       src = "";
       async decode() {}
+      removeAttribute(name: string) { if (name === "src") this.src = ""; }
     }
-    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: undefined });
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      configurable: true,
+      value: bitmapSupport === "missing" ? undefined : vi.fn(async () => { throw new Error("unsupported bitmap encoding"); })
+    });
     Object.defineProperty(globalThis, "Image", { configurable: true, value: FakeImage });
     Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeObjectURL });

@@ -12,6 +12,23 @@ import {
 
 const modulePath = fileURLToPath(import.meta.url);
 const projectRoot = resolve(dirname(modulePath), "..");
+const RENAME_RETRY_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
+
+function renameWithWindowsRetry(source, target) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(source, target);
+      return;
+    } catch (error) {
+      if (attempt >= 5 || !RENAME_RETRY_CODES.has(error?.code)) throw error;
+      // Virus scanners and file indexers can briefly retain a handle after a
+      // write on Windows. Keep the atomic temp-file replacement, but retry for
+      // at most 620 ms instead of losing an already-paid generation batch.
+      const delayMs = 20 * (2 ** attempt);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+}
 
 function hash(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -52,7 +69,7 @@ export async function generateFixedSpeech(options = {}) {
     };
     const temporaryManifest = `${manifestPath}.tmp`;
     writeFileSync(temporaryManifest, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "w" });
-    renameSync(temporaryManifest, manifestPath);
+    renameWithWindowsRetry(temporaryManifest, manifestPath);
   };
 
   for (const personaId of personaIds) {
@@ -74,7 +91,7 @@ export async function generateFixedSpeech(options = {}) {
       const audioHash = hash(result.audio);
       const temporary = `${targetPath}.tmp`;
       writeFileSync(temporary, result.audio, { flag: "w" });
-      renameSync(temporary, targetPath);
+      renameWithWindowsRetry(temporary, targetPath);
       manifest.assets = manifest.assets.filter((asset) => !(asset.persona === personaId && asset.stepId === stepId));
       manifest.assets.push({
         persona: personaId,

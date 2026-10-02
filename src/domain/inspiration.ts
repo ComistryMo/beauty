@@ -325,10 +325,50 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-async function canvasBlob(canvas: HTMLCanvasElement, quality = 0.88): Promise<Blob> {
-  return await new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("截图压缩失败。")), "image/jpeg", quality);
+function screenshotCancellationError(): Error {
+  return new Error("已取消本次导入；没有保存已上传的截图。");
+}
+
+/** Release the caller even when a browser operation itself cannot be aborted. */
+function awaitScreenshotTask<T>(start: () => Promise<T>, signal?: AbortSignal, disposeLate?: (value: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onAbort = () => fail(screenshotCancellationError());
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      Promise.resolve(start()).then((value) => {
+        if (settled) {
+          // A cancelled bitmap decode still owns a resource when it completes.
+          // Cleanup must not turn that already-handled cancellation into an
+          // unhandled rejection of this detached continuation.
+          try { disposeLate?.(value); } catch { /* The caller already cancelled. */ }
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      }, fail);
+    } catch (error) {
+      fail(error);
+    }
   });
+}
+
+async function canvasBlob(canvas: HTMLCanvasElement, quality = 0.88, signal?: AbortSignal): Promise<Blob> {
+  return await awaitScreenshotTask(() => new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("截图压缩失败。")), "image/jpeg", quality);
+  }), signal);
 }
 
 interface ScreenshotDrawable {
@@ -344,13 +384,13 @@ interface ScreenshotDrawable {
  * temporary object URL as soon as the canvas copy is complete.
  */
 async function loadScreenshotDrawable(file: File, signal?: AbortSignal): Promise<ScreenshotDrawable | undefined> {
-  if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+  if (signal?.aborted) throw screenshotCancellationError();
   if (typeof createImageBitmap === "function") {
     try {
-      const bitmap = await createImageBitmap(file);
+      const bitmap = await awaitScreenshotTask(() => createImageBitmap(file), signal, (lateBitmap) => lateBitmap.close());
       if (signal?.aborted) {
         bitmap.close();
-        throw new Error("已取消本次导入；没有保存已上传的截图。");
+        throw screenshotCancellationError();
       }
       return {
         width: bitmap.width,
@@ -359,7 +399,7 @@ async function loadScreenshotDrawable(file: File, signal?: AbortSignal): Promise
         dispose: () => bitmap.close()
       };
     } catch {
-      if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+      if (signal?.aborted) throw screenshotCancellationError();
       // Fall through to the HTMLImageElement path. Some WebKit builds expose
       // createImageBitmap but reject specific WebP/JPEG encodings.
     }
@@ -369,18 +409,29 @@ async function loadScreenshotDrawable(file: File, signal?: AbortSignal): Promise
   const objectUrl = URL.createObjectURL(file);
   const image = new Image();
   image.decoding = "async";
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    image.onload = null;
+    image.onerror = null;
+    image.removeAttribute("src");
+    URL.revokeObjectURL(objectUrl);
+  };
   try {
     if (typeof image.decode === "function") {
-      image.src = objectUrl;
-      await image.decode();
+      await awaitScreenshotTask(() => {
+        image.src = objectUrl;
+        return image.decode();
+      }, signal);
     } else {
-      await new Promise<void>((resolve, reject) => {
+      await awaitScreenshotTask(() => new Promise<void>((resolve, reject) => {
         image.onload = () => resolve();
         image.onerror = () => reject(new Error("image decode failed"));
         image.src = objectUrl;
-      });
+      }), signal);
     }
-    if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    if (signal?.aborted) throw screenshotCancellationError();
     const width = image.naturalWidth || image.width;
     const height = image.naturalHeight || image.height;
     if (!width || !height) throw new Error("image dimensions unavailable");
@@ -388,18 +439,18 @@ async function loadScreenshotDrawable(file: File, signal?: AbortSignal): Promise
       width,
       height,
       draw: (context, targetWidth, targetHeight) => context.drawImage(image, 0, 0, targetWidth, targetHeight),
-      dispose: () => URL.revokeObjectURL(objectUrl)
+      dispose
     };
   } catch {
-    URL.revokeObjectURL(objectUrl);
-    if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+    dispose();
+    if (signal?.aborted) throw screenshotCancellationError();
     throw new Error("浏览器无法读取截图尺寸，请直接上传更小的 JPEG 图片。");
   }
 }
 
 /** Downscale large phone photos before upload to reduce transfer and OCR time. */
 export async function prepareInspirationScreenshot(file: File, signal?: AbortSignal): Promise<InspirationScreenshot> {
-  if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+  if (signal?.aborted) throw screenshotCancellationError();
   if (!(["image/png", "image/jpeg", "image/webp"] as string[]).includes(file.type)) {
     throw new Error("截图只支持 PNG、JPEG 或 WebP。");
   }
@@ -410,24 +461,29 @@ export async function prepareInspirationScreenshot(file: File, signal?: AbortSig
   const drawable = await loadScreenshotDrawable(file, signal);
   if (drawable) {
     try {
-      if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
+      if (signal?.aborted) throw screenshotCancellationError();
       const size = calculateScreenshotSize(drawable.width, drawable.height);
       if (size.resized || file.size > MAX_SCREENSHOT_UPLOAD_BYTES) {
         const canvas = document.createElement("canvas");
-        canvas.width = size.width;
-        canvas.height = size.height;
-        const context = canvas.getContext("2d", { alpha: false });
-        if (!context) throw new Error("浏览器无法处理截图。");
-        context.fillStyle = "#ffffff";
-        context.fillRect(0, 0, size.width, size.height);
-        drawable.draw(context, size.width, size.height);
-        // Try a high-quality JPEG first, then progressively lower quality so
-        // a detailed phone photo has a chance to fit the 4MB upload budget.
-        for (const quality of [0.88, 0.72, 0.56]) {
-          if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
-          payload = await canvasBlob(canvas, quality);
-          payloadType = "image/jpeg";
-          if (payload.size <= MAX_SCREENSHOT_UPLOAD_BYTES) break;
+        try {
+          canvas.width = size.width;
+          canvas.height = size.height;
+          const context = canvas.getContext("2d", { alpha: false });
+          if (!context) throw new Error("浏览器无法处理截图。");
+          context.fillStyle = "#ffffff";
+          context.fillRect(0, 0, size.width, size.height);
+          drawable.draw(context, size.width, size.height);
+          // Try a high-quality JPEG first, then progressively lower quality so
+          // a detailed phone photo has a chance to fit the 4MB upload budget.
+          for (const quality of [0.88, 0.72, 0.56]) {
+            if (signal?.aborted) throw screenshotCancellationError();
+            payload = await canvasBlob(canvas, quality, signal);
+            payloadType = "image/jpeg";
+            if (payload.size <= MAX_SCREENSHOT_UPLOAD_BYTES) break;
+          }
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
         }
       }
     } finally {
@@ -437,8 +493,10 @@ export async function prepareInspirationScreenshot(file: File, signal?: AbortSig
   if (payload.size > MAX_SCREENSHOT_UPLOAD_BYTES) {
     throw new Error(`${file.name} 处理后仍超过 4MB，请先裁剪后重试。`);
   }
-  if (signal?.aborted) throw new Error("已取消本次导入；没有保存已上传的截图。");
-  const bytes = new Uint8Array(await payload.arrayBuffer());
+  if (signal?.aborted) throw screenshotCancellationError();
+  const buffer = await awaitScreenshotTask(() => payload.arrayBuffer(), signal);
+  if (signal?.aborted) throw screenshotCancellationError();
+  const bytes = new Uint8Array(buffer);
   return { name: file.name, type: payloadType, dataBase64: encodeBase64(bytes) };
 }
 

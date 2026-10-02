@@ -101,7 +101,8 @@ test("内置教程的 AI 语音只读取预生成 MP3，不调用动态合成接
   });
 
   await page.goto("/");
-  await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).click();
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await page.getByRole("button", { name: "不用摄像头，直接看完整教程" }).click();
   await page.getByLabel("语音朗读").check();
   await page.getByLabel("朗读方式").selectOption("minimax");
   await expect(page.getByText(/内置教程只播放预生成 MP3/)).toBeVisible();
@@ -110,6 +111,7 @@ test("内置教程的 AI 语音只读取预生成 MP3，不调用动态合成接
   await expect.poll(() => fixedAudioCalls).toBe(1);
   expect(dynamicCalls).toBe(0);
 
+  await page.getByText("更多控制").click();
   await page.getByRole("button", { name: "重播" }).click();
   await expect.poll(() => fixedAudioCalls).toBe(1);
   expect(dynamicCalls).toBe(0);

@@ -227,7 +227,7 @@ const steps: StepSpec[] = [
     coachMessage: "完成到这里已经很棒；化妆不是考试，也不需要和任何人比较。",
     ttsText: fixedSpeech.steps.review,
     capabilityIds: ["caption.show", "tts.speak", "session.userConfirm"],
-    completionText: "完成并关闭摄像头",
+    completionText: "完成教程",
     safetyNotes: ["如有任何刺激或不适，请卸除相关产品。"],
     estimatedSeconds: 60,
     requiresCamera: false,
@@ -267,6 +267,7 @@ function createRoutineVariant(config: {
   title: string;
   description: string;
   estimatedMinutes: [number, number];
+  requiredItems: string[];
   stepText: Partial<Record<StepSpec["phase"], StepTextOverride>>;
 }): RoutineSpec {
   const variant = structuredClone(naturalGlowRoutine);
@@ -275,6 +276,7 @@ function createRoutineVariant(config: {
   variant.title = config.title;
   variant.description = config.description;
   variant.estimatedMinutes = config.estimatedMinutes;
+  variant.requiredItems = [...config.requiredItems];
   variant.steps = variant.steps.map((step) => {
     const override = config.stepText[step.phase];
     return override ? { ...step, ...override } : step;
@@ -287,6 +289,7 @@ export const clearCommuteRoutine = createRoutineVariant({
   title: "清透通勤妆",
   description: "轻薄底妆、干净眉形和低饱和气色，适合上课、上班或想快速出门时。",
   estimatedMinutes: [7, 10],
+  requiredItems: ["个人常用底妆", "眉笔或眉粉", "膏状腮红", "个人唇部产品", "纸巾"],
   stepText: {
     base: {
       title: "轻薄持妆底妆",
@@ -327,6 +330,7 @@ export const softDateRoutine = createRoutineVariant({
   title: "温柔约会妆",
   description: "柔和眉形、通透红润感和有光泽的唇妆，适合约会、聚餐和轻松拍照。",
   estimatedMinutes: [10, 14],
+  requiredItems: ["个人常用底妆", "眉笔或眉粉", "膏状腮红", "个人唇部产品或唇蜜"],
   stepText: {
     base: {
       title: "通透光泽底妆",
@@ -364,9 +368,10 @@ export const softDateRoutine = createRoutineVariant({
 
 export const glassSkinRoutine = createRoutineVariant({
   id: "glass-skin-v1",
-  title: "韩式水光妆",
-  description: "保留自然光泽、轻柔眉眼和水润唇妆，适合喜欢清透质感的日常时刻。",
+  title: "清透水光基础妆",
+  description: "用现有的底妆、眉、腮红和唇部引导保留自然光泽；不判断肤质，也不承诺生成特定妆效。",
   estimatedMinutes: [9, 13],
+  requiredItems: ["日常保湿产品", "个人常用底妆", "眉粉或眉笔", "膏状腮红", "个人唇部产品或唇蜜"],
   stepText: {
     base: {
       title: "清透水光底妆",
@@ -380,95 +385,106 @@ export const glassSkinRoutine = createRoutineVariant({
       instruction: "用眉粉顺着毛流轻扫，先补稀疏处，再把眉头带得更淡一些。",
       caption: "顺毛流轻扫，眉头保持柔和。",
       coachMessage: "眉色轻一点，整张脸会更有呼吸感。",
-      actionCues: ["先补稀疏处", "顺毛流轻扫", "眉头带淡"]
+      actionCues: ["先补稀疏处", "顺毛流轻扫", "眉头带淡"],
+      ttsText: "第三步，柔雾自然眉。用眉粉顺着毛流轻扫，先补稀疏处，再把眉头轻轻带淡。"
     },
-      blush: {
+    blush: {
       title: "透亮腮红",
       instruction: "把少量腮红点在笑肌偏上位置，原地拍匀后向外上方晕开。",
       caption: "中心拍匀，再向外上方晕开。",
       coachMessage: "第一层淡淡的就很好看，喜欢更明显再加一点。",
-      actionCues: ["笑肌偏上点色", "原地拍匀", "向外上方晕开"]
+      actionCues: ["笑肌偏上点色", "原地拍匀", "向外上方晕开"],
+      ttsText: "第四步，透亮腮红。把少量腮红点在笑肌偏上位置，原地拍匀后向外上方晕开。"
     },
     lip: {
       title: "水润玻璃唇",
       instruction: "先在唇中薄薄上色，再向两侧带开；唇蜜集中在唇中，不必涂满。",
       caption: "唇中上色，光泽集中在中间。",
       coachMessage: "留一点自己的唇纹，也会很自然。",
-      actionCues: ["唇中薄涂", "向两侧带开", "光泽点在唇中"]
+      actionCues: ["唇中薄涂", "向两侧带开", "光泽点在唇中"],
+      ttsText: "第五步，水润玻璃唇。先在唇中薄薄上色，再向两侧带开；需要光泽时，只在唇中少量点涂唇蜜。"
     }
   }
 });
 
 export const smokyPartyRoutine = createRoutineVariant({
   id: "smoky-party-v1",
-  title: "烟熏派对妆",
-  description: "更有存在感的眉眼和低饱和唇色，适合聚会、演出或想换个心情的晚上。",
-  estimatedMinutes: [12, 18],
+  title: "夜间氛围基础妆（LAB）",
+  description: "用底妆、清晰眉形、偏上腮红和低饱和唇色营造夜间氛围；实验版不包含眼影、眼线或烟熏眼妆指导。",
+  estimatedMinutes: [10, 15],
+  requiredItems: ["个人常用底妆", "眉笔或眉粉", "膏状腮红", "低饱和唇部产品"],
   stepText: {
     base: {
       title: "平整持妆底妆",
-      instruction: "用少量持妆底妆从面中向外拍开，眼皮只留薄薄一层，方便后续上色。",
-      caption: "面中拍开，眼皮薄薄打底。",
+      instruction: "用少量持妆底妆从面中向外拍开，眼周只用工具上的余量轻轻带过，避免反复叠加。",
+      caption: "面中向外拍开，眼周只用余量轻带。",
       coachMessage: "派对妆也可以轻松完成，先薄后补更容易掌控。",
-      ttsText: "第二步，平整持妆底妆。用少量底妆从面中向外拍开，眼皮薄薄打底。"
+      ttsText: "第二步，平整持妆底妆。用少量底妆从面中向外拍开，眼周只用工具上的余量轻轻带过。"
     },
     eyebrow: {
       title: "清晰眉形",
-      instruction: "先补眉中空缺，再顺着毛流收好眉尾；最后用眉刷把边缘柔化。",
+      instruction: "先补眉中空缺，再顺着毛流收好眉尾；最后用工具上的余粉把边缘柔化。",
       caption: "补空缺、收眉尾、柔化边缘。",
       coachMessage: "眉形清楚就够了，不需要每一根都画得一样。",
-      actionCues: ["补眉中空缺", "收好眉尾", "刷子柔化边缘"]
+      actionCues: ["补眉中空缺", "收好眉尾", "余粉柔化边缘"],
+      ttsText: "第三步，清晰眉形。先补眉中空缺，再顺着毛流收好眉尾；最后用工具上的余粉柔化边缘。"
     },
     blush: {
       title: "夜色腮红",
-      instruction: "腮红先少量点在颧骨偏上的位置，向外上方晕开，让眼妆和面部气色连起来。",
+      instruction: "腮红先少量点在颧骨偏上的位置，再向外上方晕开，让眉部轮廓和面部气色更协调。",
       caption: "颧骨偏上少量点色，向外上晕开。",
       coachMessage: "把颜色叠到自己喜欢的程度就好，镜头里的浓淡可以慢慢调整。",
-      actionCues: ["颧骨偏上点色", "向外上晕开", "停下来再加"]
+      actionCues: ["颧骨偏上点色", "向外上晕开", "停下来再加"],
+      ttsText: "第四步，夜色腮红。先少量点在颧骨偏上的位置，再向外上方晕开；停下来观察后再决定是否叠加。"
     },
     lip: {
       title: "低饱和唇妆",
-      instruction: "先从唇中间上色，再向嘴角薄薄带开；眼妆突出时，唇色保持舒服就好。",
+      instruction: "先从唇中间上色，再向嘴角薄薄带开；想让眉形更突出时，唇色保持低饱和就好。",
       caption: "唇中起色，嘴角薄带，保持平衡。",
       coachMessage: "今天的重点由你决定，喜欢更亮或更淡都可以。",
-      actionCues: ["唇中落色", "向嘴角带开", "按喜好调整"]
+      actionCues: ["唇中落色", "向嘴角带开", "按喜好调整"],
+      ttsText: "第五步，低饱和唇妆。先从唇中间上色，再向嘴角薄薄带开；按自己的舒适度调整浓淡。"
     }
   }
 });
 
 export const creativeCosplayRoutine = createRoutineVariant({
   id: "creative-cosplay-v1",
-  title: "角色灵感妆",
-  description: "把角色色彩拆成容易跟做的小步骤，适合 COS、舞台和想尝试新风格的用户。",
-  estimatedMinutes: [15, 22],
+  title: "角色氛围基础妆（LAB）",
+  description: "只用现有的底妆、眉、腮红和唇部区域引导建立基础氛围；实验版不包含眼妆、面部彩绘或角色妆面还原。",
+  estimatedMinutes: [12, 18],
+  requiredItems: ["个人常用底妆", "眉笔或眉粉", "膏状腮红", "个人唇部产品"],
   stepText: {
     base: {
-      title: "均匀角色底妆",
+      title: "均匀基础底妆",
       instruction: "按自己的产品薄薄拍匀底妆；需要更高遮盖时分区域少量叠加，不要一次涂得太厚。",
       caption: "薄薄拍匀，局部少量叠加。",
-      coachMessage: "角色妆可以有创意，也要让皮肤保持舒适。",
-      ttsText: "第二步，均匀角色底妆。薄薄拍匀，需要遮盖时分区域少量叠加。"
+      coachMessage: "想尝试新氛围，也要让皮肤保持舒适。",
+      ttsText: "第二步，均匀基础底妆。薄薄拍匀，需要遮盖时分区域少量叠加。"
     },
     eyebrow: {
-      title: "角色眉形",
-      instruction: "先用遮瑕弱化原眉，再按照角色参考轻轻勾出眉峰和眉尾；不确定时可以先画淡。",
-      caption: "先淡化原眉，再画角色眉形。",
-      coachMessage: "参考图是灵感，不是必须复制的标准，保留自己的舒适度。",
-      actionCues: ["淡化原眉", "确定眉峰眉尾", "先浅后深"]
+      title: "氛围感眉形",
+      instruction: "顺着自己的眉形先补稀疏处，再轻轻调整眉峰和眉尾；不确定时先画淡，不遮盖或重塑原眉。",
+      caption: "顺着原眉补色，再轻调眉峰和眉尾。",
+      coachMessage: "灵感不等于复制，保留自己的眉形和舒适度就很好。",
+      actionCues: ["先补稀疏处", "轻调眉峰眉尾", "先浅后深"],
+      ttsText: "第三步，氛围感眉形。顺着自己的眉形先补稀疏处，再轻轻调整眉峰和眉尾；不确定时先画淡。"
     },
     blush: {
-      title: "角色腮红与高光",
-      instruction: "根据角色气质选择轻拍或横向晕染；高光只点在想强调的位置，先少量试用。",
-      caption: "按角色气质晕染，重点位置少量提亮。",
-      coachMessage: "舞台灯光会放大颜色，少量叠加更容易调整。",
-      actionCues: ["少量点色", "按方向晕染", "重点位置提亮"]
+      title: "氛围感腮红",
+      instruction: "把少量腮红点在两侧建议区域，再按想要的氛围向外上方轻拍；先完成薄薄一层，再决定是否叠加。",
+      caption: "建议区域少量点色，向外上方轻拍。",
+      coachMessage: "少量叠加更容易调整，颜色停在哪里由你决定。",
+      actionCues: ["两侧少量点色", "向外上方轻拍", "观察后再叠加"],
+      ttsText: "第四步，氛围感腮红。把少量腮红点在两侧建议区域，再向外上方轻拍；观察后再决定是否叠加。"
     },
     lip: {
-      title: "角色唇色",
+      title: "氛围感唇色",
       instruction: "先勾出自己舒服的唇形，再在唇中上色；需要更强效果时分层叠加并及时停下来观察。",
       caption: "先定唇形，再分层叠色。",
-      coachMessage: "角色感来自整体氛围，不必为了像参考图而牺牲舒适。",
-      actionCues: ["先定唇形", "唇中分层上色", "停下来观察"]
+      coachMessage: "整体氛围来自你喜欢的组合，不必为了像参考图而牺牲舒适。",
+      actionCues: ["先定唇形", "唇中分层上色", "停下来观察"],
+      ttsText: "第五步，氛围感唇色。先勾出自己舒服的唇形，再从唇中分层上色；每一层后停下来观察。"
     }
   }
 });
@@ -492,6 +508,12 @@ export function validateRoutine(routine: RoutineSpec): string[] {
   if (!routine.id.trim() || !routine.version.trim()) errors.push("教程必须包含 ID 和版本号。");
   if (!routine.expertReview.reviewerRole.trim()) errors.push("教程缺少专家审核角色。");
   if (routine.steps.length !== 6) errors.push("教程必须包含六个步骤。");
+  if (!routine.requiredItems.length || routine.requiredItems.some((item) => !item.trim())) {
+    errors.push("教程必须包含非空的所需用品清单。");
+  }
+  if (new Set(routine.requiredItems).size !== routine.requiredItems.length) {
+    errors.push("教程的所需用品不能重复。");
+  }
   const ids = new Set<string>();
   for (const [index, step] of routine.steps.entries()) {
     if (step.order !== index + 1) errors.push(`步骤 ${step.id} 的 order 不连续。`);

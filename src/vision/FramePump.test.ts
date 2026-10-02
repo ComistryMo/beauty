@@ -24,6 +24,7 @@ function fakeVideo(width = 640, height = 360) {
 function fakeClient() {
   return {
     busy: false,
+    resetMetricsWindow: vi.fn(),
     process: vi.fn(() => true)
   } as unknown as VisionWorkerClient;
 }
@@ -183,6 +184,67 @@ describe("FramePump lifecycle", () => {
     await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(1));
     video.fire(1_034);
     await vi.waitFor(() => expect(client.process).toHaveBeenCalledTimes(2));
+  });
+
+  it.each([
+    ["whole milliseconds", (index: number) => Math.round(index * 1_000 / 30)],
+    ["tenths of milliseconds", (index: number) => Math.round(index * 10_000 / 30) / 10],
+    ["small alternating jitter", (index: number) => index * 1_000 / 30 + (index % 2 ? 0.25 : -0.25)]
+  ] as const)("preserves 30 fps throughput with %s", async (_name, timestamp) => {
+    const video = fakeVideo();
+    const client = fakeClient();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ close: vi.fn() }) as unknown as ImageBitmap));
+    const pump = new FramePump(video.video, client, "preferred");
+    pump.start();
+
+    for (let index = 0; index < 300; index += 1) {
+      video.fire(1_000 + timestamp(index));
+      // Let capture, its completion handler and finally release backpressure.
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+    }
+
+    expect(client.process).toHaveBeenCalledTimes(300);
+    pump.stop();
+  });
+
+  it("caps faster input at the target rate and skips missed deadlines without a burst", async () => {
+    const video = fakeVideo();
+    const client = fakeClient();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ close: vi.fn() }) as unknown as ImageBitmap));
+    const pump = new FramePump(video.video, client, "preferred");
+    pump.start();
+
+    for (let index = 0; index < 600; index += 1) {
+      video.fire(1_000 + index * 1_000 / 60);
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+    }
+    expect(client.process).toHaveBeenCalledTimes(300);
+
+    // Resume just before an old phase boundary, not exactly on one.
+    video.fire(20_032);
+    for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+    const afterGap = vi.mocked(client.process).mock.calls.length;
+    for (let offset = 1; offset < 20; offset += 1) {
+      video.fire(20_032 + offset);
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+    }
+    expect(client.process).toHaveBeenCalledTimes(afterGap);
+    pump.stop();
+  });
+
+  it("starts a fresh metrics window at each actual pause and resume", () => {
+    const video = fakeVideo();
+    const client = fakeClient();
+    const pump = new FramePump(video.video, client, "preferred");
+
+    pump.start();
+    pump.start();
+    expect(client.resetMetricsWindow).toHaveBeenCalledTimes(1);
+    pump.stop();
+    pump.stop();
+    expect(client.resetMetricsWindow).toHaveBeenCalledTimes(2);
+    pump.start();
+    expect(client.resetMetricsWindow).toHaveBeenCalledTimes(3);
   });
 
   it("does not restart an intentionally stopped pump when quality changes", () => {

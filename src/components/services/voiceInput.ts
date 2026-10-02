@@ -9,7 +9,7 @@
  * buttons.
  */
 
-export type VoiceInputPhase = "unsupported" | "idle" | "listening" | "error";
+export type VoiceInputPhase = "unsupported" | "idle" | "starting" | "listening" | "error";
 
 export interface VoiceInputState {
   supported: boolean;
@@ -92,6 +92,7 @@ export class VoiceInputService {
   private recognition?: SpeechRecognitionLike;
   private state: VoiceInputState;
   private disposed = false;
+  private operationId = 0;
 
   constructor(
     onTranscript: (text: string) => void,
@@ -115,8 +116,12 @@ export class VoiceInputService {
     return this.state.phase === "listening";
   }
 
+  get active(): boolean {
+    return !this.disposed && Boolean(this.recognition);
+  }
+
   toggle(): boolean {
-    if (this.listening) {
+    if (this.active) {
       this.stop();
       return false;
     }
@@ -124,13 +129,22 @@ export class VoiceInputService {
   }
 
   start(): boolean {
-    if (this.disposed || !this.Recognition) {
+    if (this.disposed) return false;
+    if (!this.Recognition) {
       this.setState({ phase: "unsupported", error: undefined });
       return false;
     }
-    if (this.listening) return true;
-    this.recognition?.abort();
-    const recognition = new this.Recognition();
+    // start() returns before the permission prompt and native onstart event.
+    // Keep that interval owned so another click can cancel, not replace, it.
+    if (this.active) return true;
+    const operationId = ++this.operationId;
+    let recognition: SpeechRecognitionLike;
+    try {
+      recognition = new this.Recognition();
+    } catch {
+      this.setState({ phase: "error", error: "浏览器没有开始语音输入；你仍可以使用文字指令。" });
+      return false;
+    }
     this.recognition = recognition;
     recognition.lang = "zh-CN";
     recognition.continuous = false;
@@ -149,51 +163,71 @@ export class VoiceInputService {
         if (result?.isFinal) transcript += result[0]?.transcript ?? "";
       }
       const text = transcript.trim();
-      if (text) this.onTranscript(text);
+      if (!text) return;
+      // Retire this one-shot recognizer before a command can start playback or
+      // re-enter start(). A duplicate final/onend cannot act on the next input.
+      this.recognition = undefined;
+      this.setState({ phase: "idle", error: undefined });
+      this.endRecognition(recognition, "abort");
+      if (!this.disposed && this.operationId === operationId) this.onTranscript(text);
     };
     recognition.onerror = (event) => {
       if (this.disposed || this.recognition !== recognition) return;
+      this.recognition = undefined;
       this.setState({ phase: "error", error: errorMessage(event.error) });
+      this.endRecognition(recognition, "abort");
     };
     recognition.onend = () => {
       if (this.disposed || this.recognition !== recognition) return;
-      this.setState({ phase: this.state.phase === "error" ? "error" : "idle" });
       this.recognition = undefined;
+      this.setState({ phase: "idle", error: undefined });
     };
+    this.setState({ phase: "starting", error: undefined });
+    if (this.disposed || this.recognition !== recognition) return false;
     try {
       recognition.start();
       return true;
     } catch {
-      if (this.recognition === recognition) this.recognition = undefined;
-      this.setState({ phase: "error", error: "浏览器没有开始语音输入；你仍可以使用文字指令。" });
+      if (this.recognition === recognition) {
+        this.recognition = undefined;
+        this.setState({ phase: "error", error: "浏览器没有开始语音输入；你仍可以使用文字指令。" });
+        this.endRecognition(recognition, "abort");
+      }
       return false;
     }
   }
 
   stop(): void {
+    ++this.operationId;
     const recognition = this.recognition;
-    if (!recognition) {
-      if (this.state.phase === "listening") this.setState({ phase: "idle" });
-      return;
-    }
-    try {
-      recognition.stop();
-    } catch {
-      recognition.abort();
-    }
+    if (!recognition) return;
+    const wasStarting = this.state.phase === "starting";
+    // stop()/abort() may synchronously deliver events or throw. Invalidate
+    // ownership and state first, and never write state after calling either.
     this.recognition = undefined;
     this.setState({ phase: "idle", error: undefined });
+    this.endRecognition(recognition, wasStarting ? "abort" : "stop");
   }
 
   dispose(): void {
     this.disposed = true;
+    ++this.operationId;
     const recognition = this.recognition;
     this.recognition = undefined;
-    if (recognition) {
-      try {
-        recognition.abort();
-      } catch {
-        // A browser may throw when aborting an already-ended recognizer.
+    this.state = { ...this.state, phase: this.Recognition ? "idle" : "unsupported", error: undefined };
+    if (recognition) this.endRecognition(recognition, "abort");
+  }
+
+  private endRecognition(recognition: SpeechRecognitionLike, method: "stop" | "abort"): void {
+    try {
+      recognition[method]();
+    } catch {
+      if (method === "stop") {
+        try {
+          recognition.abort();
+        } catch {
+          // Ownership is already revoked even if the browser rejects cleanup.
+        }
       }
     }
   }

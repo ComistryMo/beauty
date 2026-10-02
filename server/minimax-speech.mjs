@@ -330,11 +330,16 @@ async function requestProvider(body, apiKey, fetchImpl, externalSignal) {
 
 function waitWithSignal(promise, signal) {
   if (!signal) return promise;
-  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const aborted = () => reject(signal.reason);
+    const aborted = () => {
+      signal.removeEventListener("abort", aborted);
+      reject(signal.reason);
+    };
     signal.addEventListener("abort", aborted, { once: true });
+    // Observe late provider rejection even when the caller cancelled during
+    // fetch startup, before this consumer subscribed to the shared promise.
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+    if (signal.aborted) aborted();
   });
 }
 
@@ -372,7 +377,11 @@ export async function synthesizeDynamicSpeech(input, options = {}) {
   const cached = fromCache(key);
   if (cached) return { ...cached, cacheHit: true, sharedRequest: false };
   const pending = inFlight.get(key);
-  if (pending) return { ...(await consumeSharedSpeech(pending, options.signal)), cacheHit: false, sharedRequest: true };
+  // A cancelled provider may not have finished its async cleanup yet. New
+  // consumers need a fresh budgeted request, not its pending rejection.
+  if (pending && !pending.controller.signal.aborted) {
+    return { ...(await consumeSharedSpeech(pending, options.signal)), cacheHit: false, sharedRequest: true };
+  }
 
   if (options.signal?.aborted) {
     throw new SpeechSynthesisError("REQUEST_ABORTED", "请求已取消。", 499);
@@ -388,6 +397,9 @@ export async function synthesizeDynamicSpeech(input, options = {}) {
       persona: normalizedInput.persona
     }))
     .then((result) => {
+      // Discard a response that won the network race after all consumers
+      // left, so it cannot overwrite a retry's audio cache entry.
+      controller.signal.throwIfAborted();
       putCache(key, result);
       return result;
     })

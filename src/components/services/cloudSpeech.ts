@@ -70,6 +70,8 @@ export class CloudSpeechService {
   private config?: SpeechConfig;
   private status: CloudSpeechStatus = { ...EMPTY_STATUS };
   private requestGeneration = 0;
+  private playbackAttempt = 0;
+  private unlockProbe?: { url: string };
   private activeRequest?: CloudSpeechRequest;
   private activeRate = 1;
   private volume = 1;
@@ -130,26 +132,23 @@ export class CloudSpeechService {
   }
 
   async unlock(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.status.loading || this.hasClipSource()) return;
+    this.releaseUnlockProbe();
     const wave = new Uint8Array([82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,100,97,116,97,0,0,0,0]);
     const url = this.urlApi.createObjectURL(new Blob([wave], { type: "audio/wav" }));
+    const probe = { url };
+    this.unlockProbe = probe;
     try {
       this.audio.volume = 0;
       this.audio.src = url;
       await this.audio.play();
-      this.audio.pause();
-      this.audio.removeAttribute("src");
-      this.audio.load();
     } catch {
       // Some browsers reject silent unlock. The first explicit replay button
       // remains a user-gesture path and local TTS remains available.
     } finally {
-      // Restore the app-selected volume. Unlock is often called from a
-      // provider switch while the user has already chosen the quieter
-      // playback setting; forcing 1 here made the next clip unexpectedly
-      // loud on mobile Safari.
-      this.audio.volume = this.volume;
-      this.urlApi.revokeObjectURL(url);
+      // A new clip/cancel may have already released this probe. Its late
+      // promise must never pause, clear or change the volume of that clip.
+      if (this.unlockProbe === probe) this.releaseUnlockProbe();
     }
   }
 
@@ -161,8 +160,13 @@ export class CloudSpeechService {
     // already-cancelled Promise.
     this.abortPendingFetch();
     const generation = ++this.requestGeneration;
+    this.playbackAttempt += 1;
+    this.releaseUnlockProbe();
     this.pauseRequested = false;
     this.audio.pause();
+    this.audio.removeAttribute("src");
+    this.audio.load();
+    this.audio.volume = this.volume;
     this.activeRequest = request;
     this.activeRate = playbackRate;
     this.setStatus({ loading: true, speaking: false, paused: false, error: undefined });
@@ -177,9 +181,7 @@ export class CloudSpeechService {
         this.setStatus({ loading: false, speaking: false, paused: true, error: undefined });
         return true;
       }
-      await this.audio.play();
-      this.setStatus({ loading: false, speaking: true, paused: false, error: undefined });
-      return true;
+      return await this.playClip(generation);
     } catch (error) {
       if (generation !== this.requestGeneration || this.disposed) return false;
       this.setStatus({
@@ -197,33 +199,32 @@ export class CloudSpeechService {
   }
 
   pause(): void {
+    if (this.disposed) return;
     this.pauseRequested = true;
+    this.playbackAttempt += 1;
     if (!this.audio.paused) this.audio.pause();
-    else if (this.status.loading || this.activeRequest) {
-      this.setStatus({ speaking: false, paused: true });
+    if (this.status.loading || this.hasClipSource()) {
+      this.setStatus({ loading: this.status.loading && !this.hasClipSource(), speaking: false, paused: true });
     }
   }
 
   async resume(): Promise<boolean> {
+    if (this.disposed) return false;
     this.pauseRequested = false;
-    if (!this.audio.src || !this.audio.paused || this.audio.ended) return false;
-    try {
-      await this.audio.play();
-      return true;
-    } catch {
-      this.setStatus({ error: "浏览器阻止了自动继续，请点“重播”。" });
-      return false;
-    }
+    if (!this.hasClipSource() || !this.audio.paused || this.audio.ended) return false;
+    return this.playClip(this.requestGeneration, "浏览器阻止了自动继续，请点“重播”。");
   }
 
   /** Keep the browser media element in sync with the app's loudness toggle. */
   setVolume(volume: number): void {
     this.volume = Math.max(0, Math.min(1, volume));
-    this.audio.volume = this.volume;
+    this.audio.volume = this.unlockProbe ? 0 : this.volume;
   }
 
   cancel(): void {
     this.requestGeneration += 1;
+    this.playbackAttempt += 1;
+    this.releaseUnlockProbe();
     this.pauseRequested = false;
     this.abortPendingFetch();
     this.audio.pause();
@@ -243,6 +244,47 @@ export class CloudSpeechService {
     this.objectUrls.clear();
     this.clips.clear();
     this.clipUrls.clear();
+  }
+
+  private async playClip(generation: number, failureMessage?: string): Promise<boolean> {
+    const attempt = ++this.playbackAttempt;
+    try {
+      await this.audio.play();
+      if (generation !== this.requestGeneration || this.disposed) return false;
+      // pause() can reject a pending play(), even at currentTime === 0.
+      // A pause/resume owns the state now; keep the original clip available
+      // and don't make the caller fall back to a different voice/instruction.
+      if (attempt !== this.playbackAttempt) return true;
+      this.setStatus({ loading: false, speaking: !this.audio.paused && !this.audio.ended, paused: false, error: undefined });
+      return true;
+    } catch (error) {
+      if (generation !== this.requestGeneration || this.disposed) return false;
+      if (attempt !== this.playbackAttempt) return true;
+      this.setStatus({
+        loading: false,
+        speaking: false,
+        paused: false,
+        error: failureMessage ?? (error instanceof Error ? error.message : "AI 语音播放失败。")
+      });
+      return false;
+    }
+  }
+
+  private hasClipSource(): boolean {
+    return this.objectUrls.has(this.audio.src);
+  }
+
+  private releaseUnlockProbe(): void {
+    const probe = this.unlockProbe;
+    if (!probe) return;
+    this.unlockProbe = undefined;
+    if (this.audio.src === probe.url) {
+      this.audio.pause();
+      this.audio.removeAttribute("src");
+      this.audio.load();
+      this.audio.volume = this.volume;
+    }
+    this.urlApi.revokeObjectURL(probe.url);
   }
 
   private isFixedRoutine(request: CloudSpeechRequest): boolean {
@@ -347,10 +389,21 @@ export class CloudSpeechService {
     this.statusCallback?.({ ...this.status });
   }
 
-  private handlePlay = () => this.setStatus({ loading: false, speaking: true, paused: false });
-  private handlePause = () => {
-    if (!this.audio.ended && this.audio.currentTime > 0) this.setStatus({ speaking: false, paused: true });
+  private handlePlay = () => {
+    if (!this.disposed && this.hasClipSource() && !this.audio.paused && !this.pauseRequested) {
+      this.setStatus({ loading: false, speaking: true, paused: false });
+    }
   };
-  private handleEnded = () => this.setStatus({ loading: false, speaking: false, paused: false });
-  private handleAudioError = () => this.setStatus({ loading: false, speaking: false, paused: false, error: "AI 语音解码失败，已保留字幕。" });
+  private handlePause = () => {
+    if (!this.disposed && this.hasClipSource() && this.audio.paused && !this.audio.ended &&
+      (this.pauseRequested || this.audio.currentTime > 0)) this.setStatus({ speaking: false, paused: true });
+  };
+  private handleEnded = () => {
+    if (!this.disposed && this.hasClipSource() && this.audio.ended) this.setStatus({ loading: false, speaking: false, paused: false });
+  };
+  private handleAudioError = () => {
+    if (!this.disposed && this.hasClipSource() && this.audio.error) {
+      this.setStatus({ loading: false, speaking: false, paused: false, error: "AI 语音解码失败，已保留字幕。" });
+    }
+  };
 }

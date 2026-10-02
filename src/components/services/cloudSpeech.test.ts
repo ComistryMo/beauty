@@ -57,6 +57,26 @@ function fakeUrlApi() {
   };
 }
 
+const fixedRequest = {
+  routineId: "silver-natural-glow",
+  routineVersion: "0.1.0-prototype",
+  stepId: "prepare",
+  text: "固定文字",
+  persona: "gentle" as const
+};
+
+async function playbackHarness() {
+  const audio = new FakeAudio();
+  const statuses: CloudSpeechStatus[] = [];
+  const urlApi = fakeUrlApi();
+  const fetchMock = vi.fn(async (url: string | URL | Request) =>
+    String(url) === "/api/speech/config" ? configResponse({ fixed: true }) : audioResponse()
+  );
+  const service = new CloudSpeechService((status) => statuses.push(status), audio as unknown as HTMLAudioElement, urlApi);
+  await service.initialize(fetchMock as typeof fetch);
+  return { audio, statuses, urlApi, fetchMock, service };
+}
+
 describe("CloudSpeechService", () => {
   it("uses a fixed MP3 asset and replays it without another network request", async () => {
     const audio = new FakeAudio();
@@ -304,5 +324,106 @@ describe("CloudSpeechService", () => {
     await pending;
 
     expect(statuses).toHaveLength(1);
+  });
+
+  it.each(["resolve", "reject"])("keeps the original clip resumable when a paused startup play later %ss", async (settlement) => {
+    const { audio, statuses, fetchMock, service } = await playbackHarness();
+    let settle!: () => void;
+    audio.play.mockImplementationOnce(() => {
+      audio.paused = false;
+      return new Promise<void>((resolve, reject) => {
+        settle = () => settlement === "resolve" ? resolve() : reject(new DOMException("Paused before playback", "AbortError"));
+      });
+    });
+    const pending = service.speak(fixedRequest, 0.75, fetchMock as typeof fetch);
+    await vi.waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    const source = audio.src;
+    service.pause();
+    expect(statuses.at(-1)).toMatchObject({ paused: true, speaking: false });
+    settle();
+
+    await expect(pending).resolves.toBe(true);
+    expect(statuses.at(-1)).toMatchObject({ loading: false, paused: true, speaking: false, error: undefined });
+    await expect(service.resume()).resolves.toBe(true);
+    expect(audio.src).toBe(source);
+    expect(audio.playbackRate).toBe(0.75);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(statuses.at(-1)).toMatchObject({ paused: false, speaking: true, error: undefined });
+    service.dispose();
+  });
+
+  it("ignores a paused play rejection that arrives after a successful resume", async () => {
+    const { audio, statuses, fetchMock, service } = await playbackHarness();
+    let rejectPlay!: (reason: unknown) => void;
+    audio.play.mockImplementationOnce(() => {
+      audio.paused = false;
+      return new Promise<void>((_, reject) => { rejectPlay = reject; });
+    });
+    const pending = service.speak(fixedRequest, 1, fetchMock as typeof fetch);
+    await vi.waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    service.pause();
+    await expect(service.resume()).resolves.toBe(true);
+    rejectPlay(new DOMException("Old pause", "AbortError"));
+
+    await expect(pending).resolves.toBe(true);
+    expect(statuses.at(-1)).toMatchObject({ speaking: true, paused: false, error: undefined });
+    service.dispose();
+  });
+
+  it.each(["resolve", "reject"])("ignores a superseded startup play that later %ss", async (settlement) => {
+    const { audio, statuses, fetchMock, service } = await playbackHarness();
+    let settle!: () => void;
+    audio.play.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      settle = () => settlement === "resolve" ? resolve() : reject(new Error("Old playback"));
+    }));
+    const pending = service.speak(fixedRequest, 1, fetchMock as typeof fetch);
+    await vi.waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    service.cancel();
+    const count = statuses.length;
+    settle();
+
+    await expect(pending).resolves.toBe(false);
+    expect(statuses).toHaveLength(count);
+    expect(statuses.at(-1)).toMatchObject({ loading: false, paused: false, speaking: false, error: undefined });
+    service.dispose();
+  });
+
+  it.each(["resolve", "reject"])("a stale unlock that later %ss cannot clear or mute newer playback", async (settlement) => {
+    const { audio, statuses, urlApi, fetchMock, service } = await playbackHarness();
+    service.setVolume(0.35);
+    let settle!: () => void;
+    audio.play.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      settle = () => settlement === "resolve" ? resolve() : reject(new Error("Old unlock"));
+    }));
+    const unlock = service.unlock();
+    const probe = audio.src;
+    service.cancel();
+    expect(urlApi.revokeObjectURL).toHaveBeenCalledWith(probe);
+    await expect(service.speak(fixedRequest, 1, fetchMock as typeof fetch)).resolves.toBe(true);
+    const source = audio.src;
+    expect(audio.volume).toBe(0.35);
+    settle();
+    await unlock;
+
+    expect(audio.src).toBe(source);
+    expect(audio.paused).toBe(false);
+    expect(statuses.at(-1)).toMatchObject({ speaking: true, paused: false, error: undefined });
+    expect(urlApi.revokeObjectURL.mock.calls.filter(([url]) => url === probe)).toHaveLength(1);
+    service.dispose();
+  });
+
+  it("does not run an unlock probe over an active or paused clip", async () => {
+    const { audio, fetchMock, service } = await playbackHarness();
+    await service.speak(fixedRequest, 1, fetchMock as typeof fetch);
+    const source = audio.src;
+    await service.unlock();
+    expect(audio.src).toBe(source);
+    expect(audio.paused).toBe(false);
+    service.pause();
+    await service.unlock();
+    expect(audio.src).toBe(source);
+    expect(audio.paused).toBe(true);
+    expect(audio.play).toHaveBeenCalledTimes(1);
+    service.dispose();
   });
 });

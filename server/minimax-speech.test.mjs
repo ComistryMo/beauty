@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as flushPending } from "node:timers/promises";
 import {
   buildMinimaxSpeechRequest,
   estimateBillableCharacters,
@@ -137,6 +140,118 @@ describe("MiniMax speech boundary", () => {
     expect(providerSignal?.aborted).toBe(false);
     release();
     await expect(second).resolves.toMatchObject({ sharedRequest: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts a fresh native HTTP request immediately after the last consumer cancels", async () => {
+    let arrivals = 0;
+    let signalArrival;
+    const firstArrival = new Promise((resolve) => { signalArrival = resolve; });
+    const body = await providerResponse().text();
+    const server = createServer((request, response) => {
+      request.resume();
+      arrivals += 1;
+      if (arrivals === 1) { signalArrival(); return; }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(body);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const fetchMock = vi.fn((_url, init) => fetch(`http://127.0.0.1:${server.address().port}`, init));
+    const options = { apiKey: "native-cancel-retry-key", fetchImpl: fetchMock };
+    const envelope = input("native-cancel-retry");
+    const controller = new AbortController();
+    try {
+      const first = synthesizeDynamicSpeech(envelope, { ...options, signal: controller.signal });
+      await firstArrival;
+      controller.abort(new Error("user cancelled"));
+      const cancelled = await first.catch((error) => error);
+      // Keep the immediate retry on the caller's first continuation; an
+      // awaited assertion would let the old request finish its cleanup first.
+      const retry = synthesizeDynamicSpeech(envelope, options);
+      expect(cancelled).toMatchObject({ code: "REQUEST_ABORTED" });
+      await expect(retry).resolves.toMatchObject({ cacheHit: false, sharedRequest: false });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(arrivals).toBe(2);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("observes the provider rejection if cancellation happens before the consumer subscribes", () => {
+    const output = execFileSync(process.execPath, ["--input-type=module", "--eval", `
+      import { synthesizeDynamicSpeech } from './server/minimax-speech.mjs';
+      const unhandled = [];
+      process.on('unhandledRejection', error => unhandled.push(error.message));
+      const controller = new AbortController();
+      const fetchImpl = (_url, init) => {
+        controller.abort(new Error('cancelled during fetch'));
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('provider rejected after cancellation')), { once: true });
+        });
+      };
+      const code = await synthesizeDynamicSpeech(${JSON.stringify(input("subscribe-race"))}, {
+        apiKey: 'local-fixture', fetchImpl, signal: controller.signal
+      }).then(() => undefined, error => error.code);
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(JSON.stringify({ code, unhandled }));
+    `], { encoding: "utf8", timeout: 5_000 });
+    expect(JSON.parse(output)).toEqual({ code: "REQUEST_ABORTED", unhandled: [] });
+  });
+
+  it.each(["success", "failure"])("isolates a cancelled generation's late %s from a pending retry", async (outcome) => {
+    let releaseOld;
+    let releaseNew;
+    const oldGate = new Promise((resolve) => { releaseOld = resolve; });
+    const newGate = new Promise((resolve) => { releaseNew = resolve; });
+    const providerSignals = [];
+    const currentAudio = Buffer.from("ID3-current-retry-audio");
+    const fetchMock = vi.fn(async (_url, init) => {
+      providerSignals.push(init.signal);
+      if (providerSignals.length === 1) {
+        await oldGate;
+        if (outcome === "failure") throw new Error("late cancelled failure");
+        return providerResponse(Buffer.from("ID3-old-cancelled-audio"));
+      }
+      await newGate;
+      return providerResponse(currentAudio);
+    });
+    const options = { apiKey: `late-${outcome}-key`, fetchImpl: fetchMock };
+    const envelope = input(`late-${outcome}`);
+    const controller = new AbortController();
+    const first = synthesizeDynamicSpeech(envelope, { ...options, signal: controller.signal });
+    controller.abort(new Error("user cancelled"));
+    await expect(first).rejects.toMatchObject({ code: "REQUEST_ABORTED" });
+    expect(providerSignals[0].aborted).toBe(true);
+    const retry = synthesizeDynamicSpeech(envelope, options).then((value) => value, (error) => ({ error }));
+    releaseOld();
+    await flushPending();
+    const sharedRetry = synthesizeDynamicSpeech(envelope, options);
+    releaseNew();
+    const [retried, shared] = await Promise.all([retry, sharedRetry]);
+
+    expect(retried).toMatchObject({ cacheHit: false, sharedRequest: false, audio: currentAudio });
+    expect(shared).toMatchObject({ cacheHit: false, sharedRequest: true, audio: currentAudio });
+    expect(providerSignals[1].aborted).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(synthesizeDynamicSpeech(envelope, options)).resolves.toMatchObject({ cacheHit: true, audio: currentAudio });
+  });
+
+  it("does not refund provider budget when a cancelled request is retried", async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async () => { await gate; return providerResponse(); });
+    const options = { apiKey: "cancel-retry-budget-key", fetchImpl: fetchMock, maxCallsPerHour: 1 };
+    const envelope = input("cancel-retry-budget");
+    const controller = new AbortController();
+    const first = synthesizeDynamicSpeech(envelope, { ...options, signal: controller.signal });
+    controller.abort(new Error("user cancelled"));
+    await expect(first).rejects.toMatchObject({ code: "REQUEST_ABORTED" });
+    const retry = synthesizeDynamicSpeech(envelope, options);
+    const assertion = expect(retry).rejects.toMatchObject({ code: "TTS_BUDGET_EXCEEDED", status: 429 });
+    release();
+
+    await assertion;
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

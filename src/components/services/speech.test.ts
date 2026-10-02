@@ -22,19 +22,22 @@ class FakeSpeechSynthesis extends EventTarget {
   voices: SpeechSynthesisVoice[] = [];
   speaking = false;
   paused = false;
+  private queued = false;
   getVoices = vi.fn(() => this.voices);
   cancel = vi.fn(() => {
     this.speaking = false;
-    this.paused = false;
+    this.queued = false;
   });
   speak = vi.fn((_utterance: SpeechSynthesisUtterance) => {
-    this.speaking = true;
+    this.queued = true;
+    this.speaking = !this.paused;
   });
   pause = vi.fn(() => {
     this.paused = true;
   });
   resume = vi.fn(() => {
     this.paused = false;
+    this.speaking = this.queued;
   });
 }
 
@@ -221,5 +224,22 @@ describe("SpeechService", () => {
 
     expect(synthesis.resume).not.toHaveBeenCalled();
     expect(synthesis.speak).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["next instruction", "new call", "replay"])("starts an explicit %s after the global synthesis queue was paused", (action) => {
+    const synthesis = installSpeech([voice("zh-CN", true)]);
+    const service = new SpeechService();
+    service.speak("上一句", 1);
+    service.pause();
+    if (action === "new call") service.cancel();
+    expect(synthesis.paused).toBe(true);
+
+    if (action === "replay") service.replay();
+    else service.speak("下一句", 1);
+
+    expect(synthesis.paused).toBe(false);
+    expect(synthesis.speaking).toBe(true);
+    expect(synthesis.resume).toHaveBeenCalledTimes(1);
+    service.dispose();
   });
 });

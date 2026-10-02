@@ -24,9 +24,10 @@ for (let index = 0; index < args.length; index += 1) {
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Invalid --port value");
 if (!dev && !existsSync(join(distRoot, "index.html"))) throw new Error("dist/index.html is missing. Run npm run build:share first.");
 
-const api = createInspirationApiHandler();
+const shutdownController = new AbortController();
+const api = createInspirationApiHandler({ signal: shutdownController.signal });
 const staticRoot = dev ? join(projectRoot, "public") : distRoot;
-const speechApi = createSpeechApiHandler({ staticRoot });
+const speechApi = createSpeechApiHandler({ staticRoot, signal: shutdownController.signal });
 const healthApi = createHealthApiHandler({ staticRoot });
 const mime = {
   ".css": "text/css; charset=utf-8",
@@ -35,6 +36,7 @@ const mime = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".webp": "image/webp",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".mp3": "audio/mpeg",
@@ -181,11 +183,28 @@ server.listen(port, host, () => {
   }
 });
 
+let shutdownStarted = false;
 async function shutdown() {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  // Stop admission and cancel active imports before any asynchronous cleanup.
+  // Otherwise an OCR cancellation could fall through to a new provider call
+  // while Vite or another cleanup operation is still completing.
+  shutdownController.abort(new Error("Server shutting down"));
+  let exitCode = 0;
   server.close();
-  if (vite) await vite.close();
-  await disposeOcr();
-  process.exit(0);
+  try {
+    const results = await Promise.allSettled([
+      Promise.resolve().then(() => vite?.close()),
+      disposeOcr()
+    ]);
+    if (results.some((result) => result.status === "rejected")) {
+      exitCode = 1;
+      console.error("SHUTDOWN_CLEANUP_FAILED");
+    }
+  } finally {
+    process.exit(exitCode);
+  }
 }
 
 process.once("SIGINT", () => void shutdown());

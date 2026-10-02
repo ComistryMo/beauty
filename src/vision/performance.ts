@@ -34,12 +34,17 @@ export function effectiveVisionRates(metrics: PerfMetrics): EffectiveVisionRates
 export class PerformanceGovernor {
   private quality: QualityLevel;
   private consecutiveSlowMs = 0;
+  private samplingEpoch?: number;
 
   constructor(initial: QualityLevel) {
     this.quality = initial;
   }
 
   evaluate(metrics: PerfMetrics, uiFrameIntervalP95Ms?: number): PerformanceDecision {
+    if (metrics.samplingEpoch !== this.samplingEpoch) {
+      this.consecutiveSlowMs = 0;
+      this.samplingEpoch = metrics.samplingEpoch;
+    }
     const rates = effectiveVisionRates(metrics);
     const faceRateSlow = rates.faceHz !== undefined && rates.faceHz < MIN_FACE_HZ;
     const handRateSlow =
@@ -63,7 +68,7 @@ export class PerformanceGovernor {
         ? "设备负载较高，免触控与手部区域提示已关闭，请使用按钮。"
         : this.quality === "conserve"
           ? "设备负载仍较高，已降低人脸分析频率。"
-          : "设备暂时无法稳定运行实时分析，已切换为无相机教程。";
+          : "设备暂时无法稳定运行实时分析，已关闭分析；镜面和按钮教程仍可使用。";
     return { quality: this.quality, changed: true, reason };
   }
 }

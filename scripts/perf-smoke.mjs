@@ -155,11 +155,11 @@ try {
     "/assets/mediapipe/vision_wasm_internal.wasm",
     "/assets/models/face_landmarker.task"
   ];
-  const allPaths = [...new Set([...faceColdPaths, "/assets/models/hand_landmarker.task"])];
+  const allPaths = [...new Set([...faceColdPaths, "/assets/models/hand_landmarker.task", "/assets/meiyu/ai-avatar.webp"])];
   for (const pathname of allPaths) {
     const releaseFile = pathname === "/" ? indexPath : join(distRoot, pathname.replace(/^\/+/, ""));
     const releaseStats = await stat(releaseFile);
-    if (releaseStats.size > 1_024) {
+    if (releaseStats.size > 1_024 && !pathname.endsWith(".webp")) {
       assert(existsSync(`${releaseFile}.gz`), `${pathname} is missing its build-time gzip sidecar`);
     }
   }
@@ -168,16 +168,22 @@ try {
     const result = await rawRequest(port, pathname, { "accept-encoding": "gzip" });
     assert(result.status === 200, `${pathname} returned HTTP ${result.status}`);
     assert(result.bytes > 0, `${pathname} returned an empty body`);
+    const expectedCache = /^\/assets\/.+-[A-Za-z0-9_-]{8,}\./.test(pathname)
+      ? "public, max-age=31536000, immutable"
+      : /^\/assets\/(?:mediapipe|models)\//.test(pathname)
+        ? "public, max-age=86400, stale-while-revalidate=604800"
+        : "no-cache";
+    assert(result.headers["cache-control"] === expectedCache, `${pathname} has unexpected cache-control`);
+    if (Number(result.headers["x-uncompressed-length"]) > 1_024 && !pathname.endsWith(".webp")) {
+      assert(result.headers["content-encoding"] === "gzip", `${pathname} was not served precompressed`);
+      assert(Number(result.headers["content-length"]) === result.bytes, `${pathname} content-length mismatch`);
+    }
     rows.push(result);
   }
 
   const indexResult = rows.find((row) => row.path === "/");
   assert(indexResult?.headers["content-security-policy"], "index response is missing CSP");
-  const compressedVision = rows.filter((row) => /\.(?:wasm|task)$/.test(row.path));
-  for (const result of compressedVision) {
-    assert(result.headers["content-encoding"] === "gzip", `${result.path} was not served precompressed`);
-    assert(Number(result.headers["content-length"]) === result.bytes, `${result.path} content-length mismatch`);
-  }
+  assert(rows.find((row) => row.path.endsWith(".webp"))?.headers["content-type"] === "image/webp", "WebP avatar has the wrong content-type");
 
   const etag = indexResult?.headers.etag;
   assert(typeof etag === "string" && etag.length > 0, "index response is missing ETag");
@@ -201,7 +207,8 @@ try {
     totalMs: row.totalMs,
     cache: row.headers["cache-control"]
   })));
-  console.log(`[OK] Face cold path: ${(faceColdBytes / 1024 / 1024).toFixed(2)} MiB transferred on loopback.`);
+  console.log(`[OK] Selected entry + Face runtime assets: ${(faceColdBytes / 1024 / 1024).toFixed(2)} MiB transferred on loopback.`);
+  console.log("[INFO] This static probe excludes images and dynamic UI chunks from that total. Use npm run perf:ui for actual first-screen browser requests.");
   console.log(`[OK] Lazy Hand path: ${(handBytes / 1024 / 1024).toFixed(2)} MiB transferred.`);
   console.log("[OK] gzip, CSP, ETag/304, cache headers, source-map exclusion and health startup passed.");
 } finally {

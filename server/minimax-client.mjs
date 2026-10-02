@@ -215,11 +215,16 @@ function combinedSignal(signal, timeoutMs) {
 
 function waitWithSignal(promise, signal) {
   if (!signal) return promise;
-  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const aborted = () => reject(signal.reason);
+    const aborted = () => {
+      signal.removeEventListener("abort", aborted);
+      reject(signal.reason);
+    };
     signal.addEventListener("abort", aborted, { once: true });
+    // Always observe the provider promise, even if cancellation happened
+    // while fetch was starting and before this consumer could subscribe.
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+    if (signal.aborted) aborted();
   });
 }
 
@@ -284,6 +289,7 @@ async function requestTutorialPlan(input, apiKey, fetchImpl, signal) {
 }
 
 export async function createMinimaxTutorialPlan(input, options = {}) {
+  options.signal?.throwIfAborted();
   const apiKey = options.apiKey ?? process.env.MINIMAX_API_KEY;
   if (!apiKey) return { used: false, reason: "MINIMAX_API_KEY 未配置。" };
 
@@ -293,7 +299,11 @@ export async function createMinimaxTutorialPlan(input, options = {}) {
   if (cached) return { ...cached, cacheHit: true };
 
   const pending = inFlight.get(key);
-  if (pending) return { ...(await consumeProviderRequest(pending, options.signal)), sharedRequest: true };
+  // The last consumer can leave before fetch finishes rejecting. A retry
+  // must reserve its own call instead of joining that abandoned generation.
+  if (pending && !pending.controller.signal.aborted) {
+    return { ...(await consumeProviderRequest(pending, options.signal)), sharedRequest: true };
+  }
 
   const limit = callsPerHour(options);
   if (!reserveProviderCall(fingerprint, limit)) {
@@ -304,6 +314,9 @@ export async function createMinimaxTutorialPlan(input, options = {}) {
   const entry = { controller, consumers: 0, settled: false, promise: undefined };
   entry.promise = requestTutorialPlan(input, apiKey, options.fetchImpl ?? fetch, controller.signal)
     .then((value) => {
+      // Cancellation can race a successful response. Never cache a result
+      // from an abandoned generation over a newer request for the same key.
+      controller.signal.throwIfAborted();
       putCache(key, value);
       return value;
     })

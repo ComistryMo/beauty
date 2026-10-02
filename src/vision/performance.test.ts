@@ -39,6 +39,15 @@ describe("PerformanceGovernor", () => {
     expect(governor.evaluate(slow)).toEqual({ quality: "preferred", changed: false });
   });
 
+  it("does not combine slow windows across an explicit sampling restart", () => {
+    const governor = new PerformanceGovernor("preferred");
+    governor.evaluate(metrics({ samplingEpoch: 1, faceLatencyP95Ms: 121 }));
+    const resumed = metrics({ samplingEpoch: 3, faceLatencyP95Ms: 121 });
+
+    expect(governor.evaluate(resumed)).toEqual({ quality: "preferred", changed: false });
+    expect(governor.evaluate(resumed)).toMatchObject({ quality: "face_only", changed: true });
+  });
+
   it("degrades in order and never moves below static tutorial mode", () => {
     const governor = new PerformanceGovernor("preferred");
     const slow = metrics();

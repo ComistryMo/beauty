@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { VisionWorkerToMain } from "../domain/types";
 import {
+  applicationAssetUrls,
   FIRST_FRAME_TIMEOUT_MS,
   FRAME_TIMEOUT_MS,
   HAND_INIT_IDLE_TIMEOUT_MS,
@@ -78,6 +79,47 @@ afterEach(() => {
 });
 
 describe("VisionWorkerClient protocol", () => {
+  it("versions the Worker protocol URL while keeping assets within the app origin", () => {
+    const urls = applicationAssetUrls();
+    const worker = new URL(urls.worker);
+    expect(worker.origin).toBe(window.location.origin);
+    expect(worker.pathname).toMatch(/\/workers\/cv\.worker\.js$/);
+    expect(worker.searchParams.get("protocol")).toBe("2");
+  });
+
+  it("excludes old metrics and round trips after an explicit sampling restart", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(2_000);
+    client.process({ close: vi.fn() } as unknown as ImageBitmap, 1_000);
+    client.resetMetricsWindow();
+    expect(posted(worker, "RESET_METRICS")).toEqual([
+      { type: "RESET_METRICS", sessionId: "session-a", samplingEpoch: 1 }
+    ]);
+
+    worker.emit(result(1, 1_000));
+    worker.emit({
+      type: "PERF_METRICS",
+      sessionId: "session-a",
+      metrics: { samplingEpoch: 0, windowMs: 20_000, faceCalls: 1, handCalls: 0, inputFramesSkipped: 0 }
+    });
+    expect(callbacks.onMetrics).not.toHaveBeenCalled();
+
+    clock.mockReturnValue(3_000);
+    client.process({ close: vi.fn() } as unknown as ImageBitmap, 2_900);
+    worker.emit(result(2, 2_900));
+    worker.emit({
+      type: "PERF_METRICS",
+      sessionId: "session-a",
+      metrics: { samplingEpoch: 1, windowMs: 2_500, faceCalls: 75, handCalls: 0, inputFramesSkipped: 0 }
+    });
+    expect(callbacks.onMetrics).toHaveBeenCalledOnce();
+    expect(callbacks.onMetrics).toHaveBeenCalledWith(expect.objectContaining({
+      samplingEpoch: 1, windowMs: 2_500, faceLatencyP95Ms: 100
+    }));
+    client.dispose();
+  });
+
   it("reports a distinct cold-start timeout after the mobile allowance", () => {
     vi.useFakeTimers();
     vi.stubGlobal("Worker", FakeWorker);
@@ -252,6 +294,39 @@ describe("VisionWorkerClient protocol", () => {
     expect(client.busy).toBe(false);
     const bitmap = { close: vi.fn() } as unknown as ImageBitmap;
     expect(client.process(bitmap, performance.now())).toBe(true);
+    client.dispose();
+  });
+
+  it("keeps a cached Hand model ready after a repeated acknowledgement on re-enable", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, worker } = createClient();
+    const ready = { type: "READY", sessionId: "session-a", component: "hand", delegate: "CPU", packageVersion: "1.0.1" } as const;
+    client.enableHands(true);
+    worker.emit(ready);
+    client.enableHands(false);
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    client.enableHands(true);
+    worker.emit(ready);
+    client.enableHands(false);
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    client.enableHands(true);
+    expect(client.busy).toBe(false);
+    client.dispose();
+  });
+
+  it("accepts the cached Hand acknowledgement after an off-toggle races its initial READY", () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { client, callbacks, worker } = createClient();
+    const ready = { type: "READY", sessionId: "session-a", component: "hand", delegate: "CPU", packageVersion: "1.0.1" } as const;
+    client.enableHands(true);
+    client.enableHands(false);
+    worker.emit(ready);
+    worker.emit({ type: "HAND_DISABLED", sessionId: "session-a" });
+    expect(callbacks.onReady).not.toHaveBeenCalled();
+    client.enableHands(true);
+    worker.emit(ready);
+    expect(client.busy).toBe(false);
+    expect(callbacks.onReady).toHaveBeenCalledWith("hand", "CPU");
     client.dispose();
   });
 

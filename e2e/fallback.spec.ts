@@ -1,13 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
 import path from "node:path";
 
-test("小红书导入经同源 API 编译为现有六步指导能力", async ({ page }) => {
+test("小红书导入经同源 API 编译为现有六步指导能力", async ({ page, baseURL }) => {
   test.setTimeout(60_000);
   const offOriginRequests: string[] = [];
   let importRequestBody: unknown;
   page.on("request", (request) => {
     const url = new URL(request.url());
-    if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
+    if (url.origin !== new URL(baseURL!).origin) offOriginRequests.push(request.url());
   });
   await page.route("**/api/inspiration/import", async (route) => {
     importRequestBody = route.request().postDataJSON();
@@ -77,24 +77,27 @@ test("小红书导入经同源 API 编译为现有六步指导能力", async ({ 
   });
 
   await page.goto("/");
+  await page.getByRole("tab", { name: "妆容选择" }).click();
   await expect(page.getByRole("button", { name: "标准", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.locator("summary").filter({ hasText: "灵感导入" }).click();
   await page.getByLabel("公开帖子链接").fill("http://xhslink.cn/o/5H6u35zshGm");
   await page.getByLabel("帖子文字（可选）").fill("清透底妆，少量腮红，再加唇釉");
   await page.getByLabel(/使用 MiniMax 智能分析/).check();
-  await page.getByRole("button", { name: "读取并生成教程" }).click();
+  await page.getByRole("button", { name: "识别并生成草稿" }).click();
 
-  await expect(page.getByText(/已生成草稿：清透通勤妆/)).toBeVisible();
-  await expect(page.getByText("MiniMax 分析已使用")).toBeVisible();
-  await expect(page.getByText("眉、腮红或唇部位置提示").first()).toBeVisible();
+  await expect(page.getByText(/已生成个性化草稿：清透通勤妆/)).toBeVisible();
+  await expect(page.getByText("MiniMax 分析已使用", { exact: true })).toBeVisible();
   await page.getByText("OCR 结果（1 张）").click();
   await expect(page.getByText("七步极速化妆顺序")).toBeVisible();
+  await page.getByText("核对并编辑六步草稿").click();
+  await expect(page.getByText("眉、腮红或唇部位置提示").first()).toBeVisible();
   const firstInstruction = page.getByLabel("指导文字").first();
   await firstInstruction.fill("先清洁双手，确认皮肤舒适，再按自己的节奏开始。");
   await page.getByLabel(/我已逐步核对/).check();
   await page.getByRole("button", { name: "确认并使用这个教程" }).click();
   await expect(page.getByText(/当前教程已切换为“清透通勤妆 · 跟画版”/)).toBeVisible();
   await expect(page.locator(".privacy-card")).toBeFocused();
-  await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).click();
+  await page.getByRole("button", { name: "不用摄像头，直接看完整教程" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "清透通勤妆 · 跟画版" })).toBeVisible();
   expect(importRequestBody).toMatchObject({ url: "http://xhslink.cn/o/5H6u35zshGm", userText: "清透底妆，少量腮红，再加唇釉", useLlm: true });
   expect(offOriginRequests).toEqual([]);
@@ -143,10 +146,12 @@ test("没有 MiniMax 密钥时可只用帖子文字生成教程", async ({ page 
     });
   });
   await page.goto("/");
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await page.locator("summary").filter({ hasText: "灵感导入" }).click();
   await expect(page.getByLabel(/MiniMax 智能分析当前未配置/)).toBeDisabled();
   await page.getByLabel("帖子文字（可选）").fill("自然眉、轻拍腮红、薄涂口红");
-  await page.getByRole("button", { name: "读取并生成教程" }).click();
-  await expect(page.getByText(/已生成草稿：文字导入妆容/)).toBeVisible();
+  await page.getByRole("button", { name: "识别并生成草稿" }).click();
+  await expect(page.getByText(/已生成规则安全模板草稿：文字导入妆容/)).toBeVisible();
 });
 
 const completionButtons = [
@@ -159,8 +164,9 @@ const completionButtons = [
 
 async function enterFallbackRoutine(page: Page) {
   await page.goto("/");
-  await expect(page.getByRole("heading", { level: 1, name: "无界妆伴" })).toBeVisible();
-  await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).click();
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "今日妆容" })).toBeVisible();
+  await page.getByRole("button", { name: "不用摄像头，直接看完整教程" }).click();
   const routineHeading = page.getByRole("heading", { level: 1, name: "自然气色妆" });
   await expect(routineHeading).toBeVisible();
   await expect(routineHeading).toBeFocused();
@@ -170,15 +176,85 @@ async function enterFallbackRoutine(page: Page) {
   await expect(firstStepHeading).toBeFocused();
 }
 
-test("首页可选择精简妆容并把动作顺序带入指导", async ({ page }) => {
+test("跟画途中相机授权失败会保留当前步骤", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          throw new DOMException("Permission denied by test", "NotAllowedError");
+        }
+      }
+    });
+  });
+
+  await enterFallbackRoutine(page);
+  await page.getByRole("button", { name: "准备好了" }).click();
+  await page.getByRole("button", { name: "底妆完成" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "自然眉" })).toBeVisible();
+
+  await page.getByRole("button", { name: "开启镜面辅助" }).click();
+
+  await expect(page.getByRole("heading", { level: 1, name: "自然眉" })).toBeVisible();
+  await expect(page.getByText(/已回到当前无相机步骤/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "眉妆完成" })).toBeVisible();
+});
+
+test("跟画途中从相机预检改回普通教程会保留当前步骤", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 480;
+          canvas.height = 640;
+          const context = canvas.getContext("2d")!;
+          context.fillStyle = "#d9b29b";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          const stream = canvas.captureStream(15);
+          let tick = 0;
+          const timer = window.setInterval(() => {
+            context.fillStyle = tick++ % 2 ? "#d9b29b" : "#d8b19a";
+            context.fillRect(0, 0, 1, 1);
+          }, 66);
+          const track = stream.getVideoTracks()[0];
+          track.addEventListener("ended", () => window.clearInterval(timer), { once: true });
+          (window as Window & { __fallbackCameraTrack: MediaStreamTrack }).__fallbackCameraTrack = track;
+          return stream;
+        }
+      }
+    });
+  });
+
+  await enterFallbackRoutine(page);
+  await page.getByRole("button", { name: "准备好了" }).click();
+  await page.getByRole("button", { name: "底妆完成" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "自然眉" })).toBeVisible();
+
+  await page.getByRole("button", { name: "开启镜面辅助" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "调整画面" })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole("button", { name: "关闭相机，改用普通教程" }).click();
+
+  await expect(page.getByRole("heading", { level: 1, name: "自然眉" })).toBeVisible();
+  await expect(page.getByText("普通教程", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "眉妆完成" })).toBeVisible();
+  await expect.poll(() => page.evaluate(
+    () => (window as Window & { __fallbackCameraTrack: MediaStreamTrack }).__fallbackCameraTrack.readyState
+  )).toBe("ended");
+});
+
+test("妆容页可选择教程并把动作顺序带入指导", async ({ page }) => {
   await page.goto("/");
+  await page.getByRole("tab", { name: "妆容选择" }).click();
   const commute = page.getByRole("button", { name: /清透通勤妆/ });
   await expect(commute).toBeVisible();
   await commute.click();
   await expect(commute).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("heading", { level: 2, name: "清透通勤妆" })).toBeVisible();
 
-  await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).click();
+  await page.getByRole("button", { name: "不用摄像头，直接看完整教程" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "清透通勤妆" })).toBeVisible();
   await page.getByRole("button", { name: "开始六步教程" }).click();
   await page.getByRole("button", { name: "准备好了" }).click();
@@ -190,15 +266,15 @@ test("首页可选择精简妆容并把动作顺序带入指导", async ({ page 
   for (const name of ["眉妆完成", "腮红完成", "唇妆完成"]) {
     await page.getByRole("button", { name }).click();
   }
-  await page.getByRole("button", { name: "完成并关闭摄像头" }).click();
+  await page.getByRole("button", { name: "完成教程" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "今天的清透通勤妆已完成" })).toBeVisible();
 });
 
-test("无相机模式可完成六步闭环且不留下会话数据", async ({ page }) => {
+test("无相机模式可完成六步闭环且不留下会话数据", async ({ page, baseURL }) => {
   const offOriginRequests: string[] = [];
   page.on("request", (request) => {
     const url = new URL(request.url());
-    if (url.origin !== "http://127.0.0.1:4174") offOriginRequests.push(request.url());
+    if (url.origin !== new URL(baseURL!).origin) offOriginRequests.push(request.url());
   });
 
   await enterFallbackRoutine(page);
@@ -217,7 +293,7 @@ test("无相机模式可完成六步闭环且不留下会话数据", async ({ pa
   await expect(page.getByRole("heading", { level: 1, name: "唇妆" })).toBeVisible();
   await page.getByRole("button", { name: "唇妆完成" }).click();
   await expect(reviewHeading).toBeVisible();
-  await page.getByRole("button", { name: "完成并关闭摄像头" }).click();
+  await page.getByRole("button", { name: "完成教程" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "今天的自然气色妆已完成" })).toBeVisible();
   await expect(page.getByText("本次会话没有保存照片、视频或人脸关键点。")).toBeVisible();
 
@@ -232,6 +308,8 @@ test("无相机模式可完成六步闭环且不留下会话数据", async ({ pa
 
 test("首页网络自检确认服务资源和私网传输速度", async ({ page }) => {
   await page.goto("/");
+  await page.getByRole("tab", { name: "妆容选择" }).click();
+  await page.locator("summary").filter({ hasText: "手机与网络帮助" }).click();
   const responsePromise = page.waitForResponse(
     (response) => response.url().includes("/api/network-test") && response.ok()
   );

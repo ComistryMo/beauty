@@ -115,13 +115,17 @@ let quality = "preferred";
 let scheduleSlot = 0;
 let consecutiveMissingFaces = 0;
 let lastLuminanceAt = -Infinity;
-let lastMetricsAt = performance.now();
+let lastMetricsAt;
+let samplingEpoch = 0;
 let faceLatencies = [];
 let handLatencies = [];
 let faceCalls = 0;
 let handCalls = 0;
 let handSuppressedByMissingFace = false;
 let handInitializationGeneration = 0;
+// The operation queue may still be waiting for a cancelled model constructor.
+// Track user intent at receipt time, before older queued enables can run.
+let latestHandIntent = { sessionId: "", sequence: 0, enabled: false, quality: "preferred", disposed: true };
 let disposed = false;
 let lastFaceTimestamp = -1;
 let lastHandTimestamp = -1;
@@ -148,15 +152,28 @@ function percentile95(values) {
   return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
 }
 
+function resetMetricsWindow(epoch = samplingEpoch) {
+  samplingEpoch = epoch;
+  // Start at the next frame, before inference. Waiting for the camera or an
+  // explicitly paused pump is not runtime throughput; slow inference is.
+  lastMetricsAt = undefined;
+  faceLatencies = [];
+  handLatencies = [];
+  faceCalls = 0;
+  handCalls = 0;
+  handSuppressedByMissingFace = false;
+}
+
 function emitMetricsIfDue() {
   const now = performance.now();
   // Two consecutive 2.5 s windows implement the documented 5 s degradation
   // trigger without reacting to a single transient spike.
-  if (now - lastMetricsAt < 2500) return;
+  if (lastMetricsAt === undefined || now - lastMetricsAt < 2500) return;
   self.postMessage({
     type: "PERF_METRICS",
     sessionId: activeSessionId,
     metrics: {
+      samplingEpoch,
       windowMs: now - lastMetricsAt,
       faceCalls,
       handCalls,
@@ -344,12 +361,7 @@ async function initialize(message) {
   lastFaceTimestamp = -1;
   lastHandTimestamp = -1;
   lastLuminanceAt = -Infinity;
-  lastMetricsAt = performance.now();
-  faceLatencies = [];
-  handLatencies = [];
-  faceCalls = 0;
-  handCalls = 0;
-  handSuppressedByMissingFace = false;
+  resetMetricsWindow(0);
   if (typeof OffscreenCanvas === "undefined") {
     postError("WASM_LOAD_FAILED", false, "OffscreenCanvas is unavailable");
     return;
@@ -366,11 +378,7 @@ async function initialize(message) {
     await initializeFace(message.preferGpu);
     // Model bootstrap time is not runtime throughput. Start the first metrics
     // window only after Face inference is actually ready.
-    lastMetricsAt = performance.now();
-    faceLatencies = [];
-    handLatencies = [];
-    faceCalls = 0;
-    handCalls = 0;
+    resetMetricsWindow();
     self.postMessage({
       type: "READY",
       sessionId: activeSessionId,
@@ -474,6 +482,7 @@ function processFrame(message) {
   }
   let task = "face";
   try {
+    lastMetricsAt ??= performance.now();
     const luminance = calculateLuminance(message.frame, message.capturedAtMs);
     task = selectTask();
     if (task === "hand") processHand(message, luminance);
@@ -501,7 +510,7 @@ function dispose() {
   luminanceCanvas = undefined;
 }
 
-async function handleMessage(message) {
+async function handleMessage(message, handIntentSequence) {
   try {
     switch (message.type) {
       case "INIT":
@@ -511,11 +520,30 @@ async function handleMessage(message) {
       case "PROCESS_FRAME":
         processFrame(message);
         break;
+      case "RESET_METRICS":
+        if (message.sessionId === activeSessionId) resetMetricsWindow(message.samplingEpoch);
+        break;
       case "ENABLE_HANDS":
-        if (message.sessionId !== activeSessionId) return;
+        if (disposed || latestHandIntent.disposed || message.sessionId !== activeSessionId ||
+          message.sessionId !== latestHandIntent.sessionId) return;
+        if (message.enabled && (handIntentSequence !== latestHandIntent.sequence ||
+          !latestHandIntent.enabled || latestHandIntent.quality !== "preferred" || quality !== "preferred")) return;
         handsEnabled = message.enabled;
         if (!handsEnabled) {
           self.postMessage({ type: "HAND_DISABLED", sessionId: activeSessionId });
+          break;
+        }
+        if (handLandmarker) {
+          // The initial READY may have crossed an off-toggle on the main
+          // thread. Confirm the retained model when it is explicitly enabled
+          // again so the client never waits for a load that is already done.
+          self.postMessage({
+            type: "READY",
+            sessionId: activeSessionId,
+            component: "hand",
+            delegate: handDelegate,
+            packageVersion: PACKAGE_VERSION
+          });
           break;
         }
         if (handsEnabled && !handLandmarker) {
@@ -533,18 +561,13 @@ async function handleMessage(message) {
               delegate: handDelegate,
               packageVersion: PACKAGE_VERSION
             });
-            // Lazy Hand initialization serializes the Worker and can take
-            // seconds. Exclude that one-time setup pause from effective Hz.
-            lastMetricsAt = performance.now();
-            faceLatencies = [];
-            handLatencies = [];
-            faceCalls = 0;
-            handCalls = 0;
-            handSuppressedByMissingFace = false;
           } catch (error) {
             handsEnabled = false;
             postError("HAND_MODEL_INIT_FAILED", true, error);
           } finally {
+            // All lazy setup outcomes suspend Face sampling: successful,
+            // failed or cancelled. None is a measure of inference throughput.
+            resetMetricsWindow();
             if (handLoadAbortController === controller) handLoadAbortController = undefined;
           }
         }
@@ -581,17 +604,38 @@ async function handleMessage(message) {
 let operation = Promise.resolve();
 self.onmessage = (event) => {
   const message = event.data;
+  let cancelHands = false;
+  if (message?.type === "INIT") {
+    latestHandIntent = {
+      sessionId: message.sessionId,
+      sequence: latestHandIntent.sequence + 1,
+      enabled: false,
+      quality: message.quality,
+      disposed: false
+    };
+    cancelHands = true;
+  } else if (message?.sessionId === latestHandIntent.sessionId && !latestHandIntent.disposed) {
+    if (message.type === "ENABLE_HANDS") {
+      latestHandIntent = { ...latestHandIntent, sequence: latestHandIntent.sequence + 1, enabled: message.enabled };
+      cancelHands = !message.enabled;
+    } else if (message.type === "SET_QUALITY") {
+      latestHandIntent = { ...latestHandIntent, quality: message.quality };
+      if (message.quality !== "preferred") {
+        latestHandIntent = { ...latestHandIntent, sequence: latestHandIntent.sequence + 1, enabled: false };
+        cancelHands = true;
+      }
+    } else if (message.type === "DISPOSE") {
+      latestHandIntent = { ...latestHandIntent, sequence: latestHandIntent.sequence + 1, enabled: false, disposed: true };
+      cancelHands = true;
+    }
+  }
+  const handIntentSequence = latestHandIntent.sequence;
   // Cancellation cannot wait behind a stalled lazy Hand download in the
   // serialized queue. Abort it synchronously, then queue normal cleanup.
-  if (
-    message?.sessionId === activeSessionId &&
-    ((message.type === "ENABLE_HANDS" && !message.enabled) ||
-      (message.type === "SET_QUALITY" && message.quality !== "preferred") ||
-      message.type === "DISPOSE")
-  ) {
-    cancelHandInitialization();
-  }
+  // The sequence also invalidates enables already waiting behind that load;
+  // only the latest eligible true may create or acknowledge a Hand model.
+  if (cancelHands) cancelHandInitialization();
   operation = operation
-    .then(() => handleMessage(message))
+    .then(() => handleMessage(message, handIntentSequence))
     .catch((error) => postError("INTERNAL_STATE_ERROR", false, error));
 };

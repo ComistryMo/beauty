@@ -71,6 +71,9 @@ export class SpeechService {
     }
     const generation = ++this.generation;
     window.speechSynthesis.cancel();
+    // cancel() clears utterances but preserves the global paused state.
+    // Only a new explicit instruction should release that pause.
+    if (window.speechSynthesis.paused) window.speechSynthesis.resume();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = this.voice.lang;
     utterance.voice = this.voice;

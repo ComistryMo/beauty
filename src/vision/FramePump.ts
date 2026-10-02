@@ -15,6 +15,8 @@ const profile = {
   static: { fps: 0, width: 0, height: 0 }
 } as const;
 
+const FRAME_TIMESTAMP_TOLERANCE_MS = 0.5;
+
 export interface CaptureDimensions {
   width: number;
   height: number;
@@ -68,7 +70,7 @@ export class FramePump {
   private callbackHandle?: number;
   private rafHandle?: number;
   private capturePending = false;
-  private lastCaptureAt = -Infinity;
+  private nextCaptureAt?: number;
   private lastVideoTime = -1;
   private consecutiveCaptureFailures = 0;
   private runGeneration = 0;
@@ -99,13 +101,15 @@ export class FramePump {
     // timestamp or failure streak from the previous session, especially on
     // RAF-only browsers where the video time can remain unchanged for a few
     // frames after resume.
-    this.lastCaptureAt = -Infinity;
+    this.nextCaptureAt = undefined;
     this.lastVideoTime = -1;
     this.consecutiveCaptureFailures = 0;
+    this.client.resetMetricsWindow();
     this.schedule(this.runGeneration);
   }
 
   stop(): void {
+    if (this.running) this.client.resetMetricsWindow();
     this.running = false;
     this.runGeneration += 1;
     // `createImageBitmap(video, …)` may remain pending while Safari is
@@ -114,7 +118,7 @@ export class FramePump {
     // handler below is generation-aware and therefore cannot clear a newer
     // run's flag when that stale promise settles.
     this.capturePending = false;
-    this.lastCaptureAt = -Infinity;
+    this.nextCaptureAt = undefined;
     this.lastVideoTime = -1;
     if (this.callbackHandle !== undefined) this.video.cancelVideoFrameCallback?.(this.callbackHandle);
     if (this.rafHandle !== undefined) cancelAnimationFrame(this.rafHandle);
@@ -158,13 +162,22 @@ export class FramePump {
     // that normal startup state as three capture failures and degrading the
     // whole session to the static tutorial.
     if (this.video.videoWidth < 1 || this.video.videoHeight < 1) return;
-    if (now - this.lastCaptureAt < 1000 / selected.fps) return;
-    this.lastCaptureAt = now;
+    const period = 1000 / selected.fps;
+    const deadline = this.nextCaptureAt ?? now;
+    // Video callback timestamps can be rounded or jitter by a fraction of a
+    // millisecond. Preserve the schedule's phase instead of discarding that
+    // remainder on every capture, which otherwise turns 30 fps into 15–20.
+    if (now + FRAME_TIMESTAMP_TOLERANCE_MS < deadline) return;
+    // Skip deadlines lost to backpressure. Never catch up with a burst of
+    // captures after a busy Worker, while retaining the target average rate.
+    this.nextCaptureAt = now + FRAME_TIMESTAMP_TOLERANCE_MS >= deadline + period
+      ? now + period
+      : deadline + period;
     this.capturePending = true;
     const generation = this.runGeneration;
     void this.capture(selected.width, selected.height, now, generation)
       .then(() => {
-        this.consecutiveCaptureFailures = 0;
+        if (generation === this.runGeneration) this.consecutiveCaptureFailures = 0;
       })
       .catch((error: unknown) => {
         if (!this.running || generation !== this.runGeneration) return;

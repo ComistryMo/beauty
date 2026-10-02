@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 const PORTRAIT = { width: 412, height: 915 };
+const SHORT_PORTRAIT = { width: 390, height: 664 };
 const NARROW_PORTRAIT = { width: 320, height: 700 };
 const COMPACT_LANDSCAPE = { width: 568, height: 320 };
 const LANDSCAPE = { width: 915, height: 412 };
@@ -49,10 +50,100 @@ test.beforeEach(async ({ page }) => {
   await page.setViewportSize(PORTRAIT);
 });
 
+test("短屏手机首屏可直接开始且通话字幕不被底栏挤压", async ({ page }) => {
+  await page.setViewportSize(SHORT_PORTRAIT);
+  await page.goto("/");
+
+  const primaryStart = page.getByRole("button", { name: "呼叫美愈" });
+  const tabbar = page.locator(".app-tabbar");
+  await expect(primaryStart).toBeVisible();
+  const homeLayout = await page.evaluate(() => {
+    const startButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("呼叫美愈"))!;
+    const nav = document.querySelector<HTMLElement>(".app-tabbar")!;
+    const startRect = startButton.getBoundingClientRect();
+    const navRect = nav.getBoundingClientRect();
+    return {
+      startBottom: startRect.bottom,
+      navTop: navRect.top,
+      horizontalOverflow: document.documentElement.scrollWidth - window.innerWidth
+    };
+  });
+  expect(homeLayout.startBottom).toBeLessThanOrEqual(homeLayout.navTop - 1);
+  expect(homeLayout.horizontalOverflow).toBeLessThanOrEqual(1);
+
+  await page.getByRole("tab", { name: "妆容选择" }).tap();
+  await page.getByRole("button", { name: "不用摄像头，直接看完整教程" }).tap();
+  const start = page.getByRole("button", { name: "开始六步教程" });
+  await expect(start).toBeInViewport();
+  await start.tap();
+  await expect(page.getByRole("region", { name: "无相机教程示意" })).toBeHidden();
+  await expect(page.getByRole("button", { name: "准备好了" })).toBeInViewport();
+
+  await page.goto("/");
+  await page.getByRole("tab", { name: "智能助手" }).tap();
+  const callButton = page.getByRole("button", { name: "呼叫美愈" });
+  await expect(callButton).toBeInViewport();
+  const callButtonBox = await callButton.boundingBox();
+  const tabbarBox = await tabbar.boundingBox();
+  expect(callButtonBox).not.toBeNull();
+  expect(tabbarBox).not.toBeNull();
+  expect(callButtonBox!.y + callButtonBox!.height).toBeLessThanOrEqual(tabbarBox!.y - 1);
+
+  await callButton.tap();
+  const call = page.getByRole("dialog", { name: /正在与小愈通话/ });
+  const callLayout = await call.evaluate((dialog) => {
+    const transcript = dialog.querySelector<HTMLElement>(".conversation-transcript")!;
+    const footer = dialog.querySelector<HTMLElement>(".call-controls")!;
+    return {
+      transcriptHeight: transcript.clientHeight,
+      footerBottom: footer.getBoundingClientRect().bottom,
+      viewportHeight: window.innerHeight
+    };
+  });
+  expect(callLayout.transcriptHeight).toBeGreaterThanOrEqual(96);
+  expect(callLayout.footerBottom).toBeLessThanOrEqual(callLayout.viewportHeight + 1);
+});
+
+test("美愈五页在 320px 特大字号下可触控且助手可开始通话", async ({ page }) => {
+  await page.setViewportSize(NARROW_PORTRAIT);
+  await page.goto("/");
+  await expect(page.getByRole("tab", { name: "智能助手" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("img", { name: "美愈 AI 形象" })).toBeVisible();
+  await page.getByRole("tab", { name: "我的", exact: true }).tap();
+  await page.getByRole("combobox", { name: "字号", exact: true }).selectOption("x-large");
+  await expect(page.locator(".app")).toHaveAttribute("data-font-scale", "x-large");
+
+  for (const name of ["妆容选择", "妆友圈", "化妆包", "我的", "智能助手"]) {
+    const tab = page.getByRole("tab", { name, exact: true });
+    await tab.tap();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expectNoHorizontalOverflow(page);
+    await expectLargeTouchControls(page);
+  }
+
+  await page.getByText("教程与语音设置", { exact: true }).tap();
+  await expect(page.getByRole("button", { name: /夜间氛围基础妆/ })).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await expectLargeTouchControls(page);
+  await page.getByRole("button", { name: "呼叫美愈" }).tap();
+  const call = page.getByRole("dialog", { name: /正在与小愈通话/ });
+  await expect(call.getByText(/第 1 步，共 6 步：准备与安全/)).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  await expectLargeTouchControls(page);
+  await call.getByRole("button", { name: "下一步", exact: true }).tap();
+  await expect(call.getByText(/第 2 步，共 6 步：轻薄底妆/)).toBeVisible();
+  await expect(call.locator(".call-controls").getByRole("button", { name: "挂断", exact: true })).toBeInViewport();
+});
+
 test("手机竖屏和横屏可通过触控使用完整的无相机教程", async ({ page }) => {
   await page.setViewportSize(NARROW_PORTRAIT);
   await page.goto("/");
-  await expect(page.getByRole("heading", { level: 1, name: "无界妆伴" })).toBeVisible();
+  await page.getByRole("tab", { name: "妆容选择" }).tap();
+  await expect(page.getByRole("heading", { level: 1, name: "今日妆容" })).toBeVisible();
+  const help = page.locator("summary").filter({ hasText: "手机与网络帮助" });
+  await expect(page.getByRole("heading", { level: 2, name: "手机使用提示" })).toBeHidden();
+  await help.tap();
+  await expect(help).toContainText("收起");
   await expect(page.getByRole("heading", { level: 2, name: "手机使用提示" })).toBeVisible();
   await expect.poll(() => page.evaluate(() => navigator.maxTouchPoints)).toBeGreaterThan(0);
   await page.getByRole("button", { name: "特大" }).tap();
@@ -60,7 +151,7 @@ test("手机竖屏和横屏可通过触控使用完整的无相机教程", async
   await expectNoHorizontalOverflow(page);
   await expectLargeTouchControls(page);
 
-  await page.getByRole("button", { name: "不用摄像头，阅读完整教程" }).tap();
+  await page.getByRole("button", { name: "不用摄像头，直接看完整教程" }).tap();
   await expect(page.getByRole("heading", { level: 1, name: "自然气色妆" })).toBeVisible();
   await expect(page.getByText("无相机教程", { exact: true })).toBeVisible();
   await expectNoHorizontalOverflow(page);
@@ -68,7 +159,7 @@ test("手机竖屏和横屏可通过触控使用完整的无相机教程", async
 
   await page.getByRole("button", { name: "开始六步教程" }).tap();
   await expect(page.getByRole("heading", { level: 1, name: /准备与安全/ })).toBeVisible();
-  await expect(page.getByRole("region", { name: "无相机教程示意" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "无相机教程示意" })).toBeHidden();
   await expectNoHorizontalOverflow(page);
   await expectLargeTouchControls(page);
 
@@ -87,9 +178,13 @@ test("手机竖屏和横屏可通过触控使用完整的无相机教程", async
   for (const buttonName of ["底妆完成", "眉妆完成", "腮红完成", "唇妆完成"]) {
     await page.getByRole("button", { name: buttonName }).tap();
     await expectNoHorizontalOverflow(page);
+    if (buttonName === "底妆完成") {
+      await expect(page.getByRole("heading", { level: 1, name: "自然眉" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "无相机教程示意" })).toBeVisible();
+    }
   }
   await expect(page.getByRole("heading", { level: 1, name: "最终复盘" })).toBeVisible();
-  await page.getByRole("button", { name: "完成并关闭摄像头" }).tap();
+  await page.getByRole("button", { name: "完成教程" }).tap();
   await expect(page.getByRole("heading", { level: 1, name: "今天的自然气色妆已完成" })).toBeVisible();
   await expectNoHorizontalOverflow(page);
 });
@@ -124,7 +219,8 @@ test("手机相机预检支持竖屏视频、旋转重排和安全关闭", async
   });
 
   await page.goto("/");
-  await page.getByRole("button", { name: "同意并开启镜子" }).tap();
+  await page.getByRole("tab", { name: "妆容选择" }).tap();
+  await page.getByRole("button", { name: "可选：同意并开启实时镜面" }).tap();
   await expect(page.getByRole("heading", { level: 1, name: "调整画面" })).toBeVisible({
     timeout: 60_000
   });
@@ -216,24 +312,34 @@ test("手机相机预检支持竖屏视频、旋转重排和安全关闭", async
   await rotate(page, PORTRAIT);
   await page.getByRole("button", { name: /继续$/ }).tap();
   await expect(page.getByRole("heading", { level: 1, name: "自然气色妆" })).toBeVisible();
+  await page.locator("summary").filter({ hasText: "辅助设置" }).tap();
   const gestureSwitch = page.getByRole("checkbox", { name: /张掌进入下一步/ });
   if (await gestureSwitch.isChecked()) await gestureSwitch.uncheck();
   await page.getByRole("button", { name: "开始六步教程" }).tap();
   const focusedStepHeading = page.getByRole("heading", { level: 1, name: /准备与安全/ });
   await expect(focusedStepHeading).toBeFocused();
-  const stickyOverlap = await page.evaluate(() => {
+  const stickyLayout = await page.evaluate(() => {
     const shell = document.querySelector<HTMLElement>(".camera-shell")!;
     const heading = document.querySelector<HTMLElement>(".guide-panel h1")!;
     const shellRect = shell.getBoundingClientRect();
     const headingRect = heading.getBoundingClientRect();
-    return Math.max(0, shellRect.bottom - headingRect.top);
+    return {
+      overlap: Math.max(0, shellRect.bottom - headingRect.top),
+      shellTop: shellRect.top,
+      shellBottom: shellRect.bottom,
+      shellHeight: shellRect.height,
+      headingTop: headingRect.top,
+      scrollY: window.scrollY,
+      documentHeight: document.documentElement.scrollHeight,
+      viewportHeight: window.innerHeight
+    };
   });
-  expect(stickyOverlap).toBeLessThanOrEqual(1);
+  expect(stickyLayout.overlap, JSON.stringify(stickyLayout)).toBeLessThanOrEqual(1);
   await expectNoHorizontalOverflow(page);
 
-  await page.getByRole("button", { name: "退出并关闭摄像头" }).tap();
+  await page.getByRole("button", { name: "退出并关闭镜面" }).tap();
   await page.getByRole("button", { name: "退出并清理" }).tap();
-  await expect(page.getByRole("heading", { level: 1, name: "无界妆伴" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "今日妆容" })).toBeVisible();
   await expect
     .poll(() =>
       page.evaluate(
@@ -252,7 +358,8 @@ test("手机通过普通局域网 HTTP 打开时会在授权前解释并禁用�
     });
   });
   await page.goto("/");
+  await page.getByRole("tab", { name: "妆容选择" }).tap();
   await expect(page.getByText(/手机实时镜面需要 HTTPS/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "当前连接无法开启镜子" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "不用摄像头，阅读完整教程" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "当前连接无法开启镜面" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "不用摄像头，直接看完整教程" })).toBeEnabled();
 });

@@ -167,6 +167,8 @@ export interface VisionSnapshot {
 export type QualityLevel = "preferred" | "face_only" | "conserve" | "static";
 
 export interface PerfMetrics {
+  /** Changes when capture explicitly pauses/restarts; idle time is not a sample. */
+  samplingEpoch?: number;
   windowMs: number;
   faceCalls: number;
   handCalls: number;
@@ -213,6 +215,7 @@ export type MainToVisionWorker =
       frame: ImageBitmap;
     }
   | { type: "ENABLE_HANDS"; sessionId: string; enabled: boolean }
+  | { type: "RESET_METRICS"; sessionId: string; samplingEpoch: number }
   | { type: "SET_QUALITY"; sessionId: string; quality: QualityLevel }
   | { type: "DISPOSE"; sessionId: string };
 

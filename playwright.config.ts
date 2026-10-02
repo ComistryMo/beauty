@@ -1,5 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const testPort = Number(process.env.WUJIE_E2E_PORT ?? 4174);
+if (!Number.isInteger(testPort) || testPort < 1 || testPort > 65_535) {
+  throw new Error("WUJIE_E2E_PORT must be an integer between 1 and 65535");
+}
+const testOrigin = `http://127.0.0.1:${testPort}`;
+
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
@@ -9,13 +15,13 @@ export default defineConfig({
   retries: 0,
   reporter: "list",
   use: {
-    baseURL: "http://127.0.0.1:4174",
+    baseURL: testOrigin,
     trace: "retain-on-failure"
   },
   webServer: {
     // Keep E2E isolated from the developer-facing server on 4173.
-    command: "npm run dev -- --host 127.0.0.1 --port 4174",
-    url: "http://127.0.0.1:4174",
+    command: `npm run dev -- --host 127.0.0.1 --port ${testPort}`,
+    url: testOrigin,
     // The suite exercises lazy-loaded Worker assets. Reusing a Vite process
     // owned by another Playwright run lets that owner terminate the server
     // while this run is still fetching the Hand model.

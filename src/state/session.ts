@@ -29,6 +29,7 @@ export function createSessionId(): string {
 }
 
 export type SessionAction =
+  | { type: "START_COMPANION" }
   | {
       type: "START_CAMERA";
       sessionId: string;
@@ -41,17 +42,27 @@ export type SessionAction =
   | { type: "VISION_HAND_READY" }
   | { type: "ENTER_PRECHECK"; returnPhase?: PostPrecheckPhase }
   | { type: "REENTER_PRECHECK"; returnPhase: PostPrecheckPhase; notice?: string }
-  | { type: "USE_FALLBACK"; reason?: string; currentStepIndex?: number }
+  | {
+      type: "USE_FALLBACK";
+      reason?: string;
+      currentStepIndex?: number;
+      returnPhase?: "routineIntro" | "fallbackTutorial" | "review";
+    }
   | { type: "USE_MIRROR_FALLBACK"; reason: string }
   | { type: "PRECHECK_CONTINUE" }
   | { type: "START_ROUTINE"; startStepIndex?: number }
-  | { type: "NEXT_STEP"; lastGuidedIndex: number }
-  | { type: "PREVIOUS_STEP" }
+  | { type: "NEXT_STEP"; lastGuidedIndex: number; expectedStepIndex: number }
+  | { type: "PREVIOUS_STEP"; expectedStepIndex: number }
   | { type: "PAUSE" }
   | { type: "RESUME" }
   | { type: "OPEN_REVIEW" }
   /** Stop camera resources while a still-active assistant call remains open. */
-  | { type: "RETURN_TO_CALL"; currentStepIndex?: number; notice?: string }
+  | {
+      type: "RETURN_TO_CALL";
+      currentStepIndex?: number;
+      notice?: string;
+      returnPhase?: "fallbackTutorial" | "review";
+    }
   | { type: "COMPLETE" }
   | { type: "REQUEST_EXIT" }
   | { type: "CANCEL_EXIT" }
@@ -75,14 +86,14 @@ export function createInitialSession(notice?: string): SessionState {
     currentStepIndex: 0,
     cameraStatus: "off",
     visionStatus: "idle",
-    gestureEnabled: true,
+    gestureEnabled: false,
     // A voice-first companion should speak after the user explicitly starts a
     // call. The default engine remains the on-device browser voice; selecting
     // MiniMax is still an independent, explicit choice.
     ttsEnabled: true,
     speechProvider: "local",
     speechPersona: "gentle",
-    speechRate: 0.75,
+    speechRate: 1,
     fontScale: "standard",
     qualityLevel: "preferred",
     notice
@@ -95,6 +106,20 @@ function canResume(phase: SessionPhase | undefined): phase is SessionPhase {
 
 export function sessionReducer(state: SessionState, action: SessionAction): SessionState {
   switch (action.type) {
+    case "START_COMPANION":
+      return {
+        ...state,
+        phase: "fallbackTutorial",
+        mode: "fallback",
+        currentStepIndex: 0,
+        cameraStatus: "off",
+        visionStatus: "idle",
+        qualityLevel: "preferred",
+        afterPrecheckPhase: undefined,
+        resumePhase: undefined,
+        error: undefined,
+        notice: undefined
+      };
     case "START_CAMERA":
       return {
         ...state,
@@ -131,7 +156,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case "USE_FALLBACK":
       return {
         ...state,
-        phase: "fallbackTutorial",
+        phase: action.returnPhase ?? "fallbackTutorial",
         mode: "fallback",
         currentStepIndex: safeStepIndex(action.currentStepIndex),
         cameraStatus: "ended",
@@ -176,6 +201,13 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case "NEXT_STEP":
       {
         const currentStepIndex = safeStepIndex(state.currentStepIndex);
+        // React buttons, keyboard shortcuts and voice commands can deliver the
+        // same user intent twice before a render commits. The caller includes
+        // the step it observed; once the first transition advances state, a
+        // duplicate or late action becomes a no-op instead of skipping a step.
+        if (!Number.isInteger(action.expectedStepIndex) || action.expectedStepIndex !== currentStepIndex) {
+          return state;
+        }
         const lastGuidedIndex = safeGuidedStepIndex(action.lastGuidedIndex);
         if (currentStepIndex >= lastGuidedIndex) {
           return { ...state, phase: "review", currentStepIndex: lastGuidedIndex + 1 };
@@ -183,6 +215,10 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         return { ...state, currentStepIndex: currentStepIndex + 1 };
       }
     case "PREVIOUS_STEP":
+      if (
+        !Number.isInteger(action.expectedStepIndex) ||
+        action.expectedStepIndex !== safeStepIndex(state.currentStepIndex)
+      ) return state;
       if (state.phase === "review") {
         return { ...state, phase: "guiding", currentStepIndex: Math.max(0, safeStepIndex(state.currentStepIndex) - 1) };
       }
@@ -196,7 +232,12 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case "RETURN_TO_CALL":
       return {
         ...state,
-        phase: "consent",
+        // The call is now another view over the reducer-owned tutorial, not a
+        // separate progress store. Returning from a mirror must therefore
+        // remain inside the active fallback tutorial; moving to consent would
+        // make subsequent call commands advance only the transcript while the
+        // authoritative step index stayed behind.
+        phase: action.returnPhase ?? "fallbackTutorial",
         mode: "fallback",
         // Returning from the mirror must not silently discard the step the
         // user was working on. The call overlay keeps its own pointer, while
@@ -212,6 +253,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         notice: action.notice
       };
     case "COMPLETE":
+      if (state.phase === "completed") return state;
       return { ...state, phase: "completed", cameraStatus: "ended", visionStatus: "idle" };
     case "REQUEST_EXIT":
       return { ...state, resumePhase: state.phase, phase: "exiting" };

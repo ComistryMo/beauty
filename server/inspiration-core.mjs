@@ -1,10 +1,6 @@
-import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { createWorker } from "tesseract.js";
 import { createMinimaxTutorialPlan } from "./minimax-client.mjs";
-
-const require = createRequire(import.meta.url);
-const chineseLanguage = require("@tesseract.js-data/chi_sim");
+import { createOcrProcess } from "./ocr-process.mjs";
 
 const MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1";
 const PAGE_HOSTS = new Set([
@@ -35,6 +31,9 @@ const TOPICS = [
 ];
 
 let ocrWorkerPromise;
+let ocrHost;
+let ocrDisposed = false;
+let ocrDisposePromise;
 let ocrQueue = Promise.resolve();
 
 export class InspirationImportError extends Error {
@@ -69,6 +68,14 @@ function validatePublicPageUrl(raw) {
   return url;
 }
 
+function discardResponseBody(response) {
+  try {
+    // Start cancelling before another redirect/fallback can run. Cleanup must
+    // not hide the selected result or wait on an unresponsive upstream body.
+    void response.body?.cancel().catch(() => undefined);
+  } catch { /* Preserve the original response or validation error. */ }
+}
+
 async function readLimited(response, maxBytes) {
   const declared = Number(response.headers.get("content-length") || 0);
   if (declared > maxBytes) throw new InspirationImportError("SOURCE_TOO_LARGE", "来源内容超过 Demo 的安全大小限制。", 413);
@@ -76,17 +83,22 @@ async function readLimited(response, maxBytes) {
   if (!reader) return Buffer.alloc(0);
   const chunks = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      throw new InspirationImportError("SOURCE_TOO_LARGE", "来源内容超过 Demo 的安全大小限制。", 413);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new InspirationImportError("SOURCE_TOO_LARGE", "来源内容超过 Demo 的安全大小限制。", 413);
+      }
+      chunks.push(Buffer.from(value));
     }
-    chunks.push(Buffer.from(value));
+    return Buffer.concat(chunks, total);
+  } finally {
+    // The fetch owner cancels any unread body in its finally block, including
+    // failures after headers or a partial read. Release its reader first.
+    reader.releaseLock();
   }
-  return Buffer.concat(chunks, total);
 }
 
 function operationSignal(signal, timeoutMs) {
@@ -111,20 +123,24 @@ async function fetchPublicPage(startUrl, externalSignal) {
       },
       signal
     });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      if (!location) throw new InspirationImportError("BAD_REDIRECT", "分享链接没有提供可用的跳转地址。", 502);
-      const next = new URL(location, current);
-      if (!/^https?:$/.test(next.protocol) || !isPageHost(next.hostname)) {
-        throw new InspirationImportError("UNSAFE_REDIRECT", "链接跳转到了不受支持的站点。", 400);
+    try {
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) throw new InspirationImportError("BAD_REDIRECT", "分享链接没有提供可用的跳转地址。", 502);
+        const next = new URL(location, current);
+        if (!/^https?:$/.test(next.protocol) || !isPageHost(next.hostname)) {
+          throw new InspirationImportError("UNSAFE_REDIRECT", "链接跳转到了不受支持的站点。", 400);
+        }
+        current = next;
+        continue;
       }
-      current = next;
-      continue;
+      if (!response.ok) throw new InspirationImportError("SOURCE_UNAVAILABLE", `帖子页面暂时无法读取（HTTP ${response.status}）。`, 502);
+      const type = response.headers.get("content-type") ?? "";
+      if (!type.includes("text/html")) throw new InspirationImportError("UNEXPECTED_CONTENT", "链接返回的不是公开帖子页面。", 422);
+      return { html: (await readLimited(response, MAX_HTML_BYTES)).toString("utf8"), finalUrl: current.href };
+    } finally {
+      discardResponseBody(response);
     }
-    if (!response.ok) throw new InspirationImportError("SOURCE_UNAVAILABLE", `帖子页面暂时无法读取（HTTP ${response.status}）。`, 502);
-    const type = response.headers.get("content-type") ?? "";
-    if (!type.includes("text/html")) throw new InspirationImportError("UNEXPECTED_CONTENT", "链接返回的不是公开帖子页面。", 422);
-    return { html: (await readLimited(response, MAX_HTML_BYTES)).toString("utf8"), finalUrl: current.href };
   }
   throw new InspirationImportError("TOO_MANY_REDIRECTS", "分享链接跳转次数过多。", 400);
 }
@@ -252,46 +268,63 @@ async function fetchImage(startUrl, externalSignal) {
       headers: { "user-agent": MOBILE_USER_AGENT, referer: "https://www.xiaohongshu.com/", accept: "image/*" },
       signal
     });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      if (!location) throw new Error("image redirect missing location");
-      const next = new URL(location, current);
-      if (!/^https?:$/.test(next.protocol) || !isImageHost(next.hostname)) throw new Error("blocked image redirect");
-      current = next;
-      continue;
+    try {
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) throw new Error("image redirect missing location");
+        const next = new URL(location, current);
+        if (!/^https?:$/.test(next.protocol) || !isImageHost(next.hostname)) throw new Error("blocked image redirect");
+        current = next;
+        continue;
+      }
+      const declaredType = (response.headers.get("content-type") ?? "").split(";")[0].toLowerCase().replace("image/jpg", "image/jpeg");
+      if (!response.ok || !declaredType.startsWith("image/")) throw new Error(`image HTTP ${response.status}`);
+      const buffer = await readLimited(response, MAX_IMAGE_BYTES);
+      const info = inspectImageBuffer(buffer);
+      if (declaredType !== info.type) throw new Error("image content-type mismatch");
+      return { buffer, ...info };
+    } finally {
+      discardResponseBody(response);
     }
-    const declaredType = (response.headers.get("content-type") ?? "").split(";")[0].toLowerCase().replace("image/jpg", "image/jpeg");
-    if (!response.ok || !declaredType.startsWith("image/")) throw new Error(`image HTTP ${response.status}`);
-    const buffer = await readLimited(response, MAX_IMAGE_BYTES);
-    const info = inspectImageBuffer(buffer);
-    if (declaredType !== info.type) throw new Error("image content-type mismatch");
-    return { buffer, ...info };
   }
   throw new Error("too many image redirects");
 }
 
-async function getOcrWorker() {
+function getOcrWorker() {
+  if (ocrDisposed) return Promise.reject(new InspirationImportError("OCR_DISPOSED", "本地 OCR 已关闭。", 503));
+  if (ocrHost?.closed) {
+    ocrHost = undefined;
+    ocrWorkerPromise = undefined;
+  }
+  if (ocrHost?.stopping || (ocrHost && !ocrWorkerPromise)) {
+    // Never overlap hosts when the previous process has not confirmed exit.
+    return Promise.reject(new InspirationImportError("OCR_UNAVAILABLE", "本地 OCR 暂时不可用。", 503));
+  }
   if (!ocrWorkerPromise) {
-    ocrWorkerPromise = createWorker(chineseLanguage.code, 1, {
-      langPath: chineseLanguage.langPath,
-      gzip: chineseLanguage.gzip,
-      // The language package already lives in node_modules. Do not let the
-      // OCR worker create a persistent traineddata cache in the repository.
-      cacheMethod: "none"
-    }).catch((error) => {
-      ocrWorkerPromise = undefined;
+    const host = createOcrProcess();
+    ocrHost = host;
+    const pending = host.ready.catch((error) => {
+      if (ocrWorkerPromise === pending) ocrWorkerPromise = undefined;
+      if (ocrHost === host && host.closed) ocrHost = undefined;
       throw error;
     });
+    ocrWorkerPromise = pending;
   }
+  // Return the stored Promise itself. An async wrapper would create a new
+  // identity, preventing the first timed-out job from releasing this Worker.
   return ocrWorkerPromise;
 }
 
-function recognizeBuffer(buffer, label, origin) {
+function recognizeBuffer(buffer, label, origin, signal) {
   const job = async () => {
-    const workerPromise = ocrWorkerPromise ?? getOcrWorker();
-    const worker = await workerPromise;
+    let workerPromise;
+    let worker;
     let timeout;
     try {
+      throwIfAborted(signal);
+      workerPromise = getOcrWorker();
+      worker = await workerPromise;
+      throwIfAborted(signal);
       const { data } = await Promise.race([
         worker.recognize(buffer),
         new Promise((_, reject) => {
@@ -309,18 +342,42 @@ function recognizeBuffer(buffer, label, origin) {
         confidence: Math.max(0, Math.min(100, Math.round(data.confidence ?? 0)))
       };
     } catch (error) {
-      if (error?.code === "OCR_TIMEOUT") {
-        await worker.terminate().catch(() => undefined);
+      if (worker && (error?.code === "OCR_TIMEOUT" || worker.closed || worker.stopping)) {
+        await worker.terminate(error).catch(() => undefined);
         if (ocrWorkerPromise === workerPromise) ocrWorkerPromise = undefined;
+        if (ocrHost === worker && worker.closed) ocrHost = undefined;
       }
       throw error;
     } finally {
       clearTimeout(timeout);
+      buffer = undefined;
     }
   };
   const queued = ocrQueue.then(job, job);
+  // Serialize the actual OCR work, not the caller's abortable wait. Cancelling
+  // one caller must not start another recognition on this shared Worker early.
   ocrQueue = queued.then(() => undefined, () => undefined);
-  return queued;
+  if (!signal) return queued;
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      // A cancelled queued job no longer needs to retain its image. Its
+      // signal is checked again before creating/using the shared OCR Worker.
+      buffer = undefined;
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    queued.then(
+      (result) => {
+        signal.removeEventListener("abort", cancel);
+        resolve(result);
+      },
+      (error) => {
+        signal.removeEventListener("abort", cancel);
+        reject(error);
+      }
+    );
+  });
 }
 
 function evidenceForTopic(topic, text) {
@@ -408,7 +465,7 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
   for (const input of ocrInputs) {
     throwIfAborted(signal);
     try {
-      ocr.push(await recognizeBuffer(input.buffer, input.label, input.origin));
+      ocr.push(await recognizeBuffer(input.buffer, input.label, input.origin, signal));
     } catch {
       imageErrors.push(`${input.label} OCR 失败，已跳过。`);
     }
@@ -506,13 +563,24 @@ export async function importInspiration({ url, userText, screenshots, useLlm = f
 }
 
 export async function disposeOcr() {
-  if (!ocrWorkerPromise) return;
-  try {
-    const worker = await ocrWorkerPromise;
-    await worker.terminate();
-  } finally {
-    ocrWorkerPromise = undefined;
+  // Close admission synchronously: pending queue entries must never respawn a
+  // model after server shutdown. The host is available before SDK readiness.
+  ocrDisposed = true;
+  if (!ocrDisposePromise) {
+    const host = ocrHost;
+    ocrDisposePromise = (async () => {
+      if (!host) return;
+      try {
+        await host.terminate();
+      } finally {
+        if (ocrHost === host && host.closed) {
+          ocrHost = undefined;
+          ocrWorkerPromise = undefined;
+        }
+      }
+    })();
   }
+  return ocrDisposePromise;
 }
 
 /** Warm the local Chinese OCR worker while the server is starting so the
@@ -522,7 +590,8 @@ export async function warmOcr() {
     await getOcrWorker();
     return true;
   } catch {
-    // Keep lazy retry behavior for a transient startup/resource failure.
+    // Retry transient failures only after the old process confirms exit;
+    // disposal and an unconfirmed cleanup remain closed to new work.
     return false;
   }
 }

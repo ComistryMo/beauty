@@ -38,7 +38,9 @@ export interface VisionAssetUrls {
 export function applicationAssetUrls(): VisionAssetUrls {
   const base = new URL(import.meta.env.BASE_URL, window.location.href);
   return {
-    worker: new URL("workers/cv.worker.js", base).href,
+    // Keep the message contract paired with this client, including older
+    // deployments that may have cached the unversioned Worker URL.
+    worker: new URL("workers/cv.worker.js?protocol=2", base).href,
     wasmRoot: new URL("assets/mediapipe", base).href,
     faceModel: new URL("assets/models/face_landmarker.task", base).href,
     handModel: new URL("assets/models/hand_landmarker.task", base).href
@@ -60,6 +62,8 @@ export class VisionWorkerClient {
   private callbacks: VisionClientCallbacks;
   private assets: VisionAssetUrls;
   private skipped = 0;
+  private samplingEpoch = 0;
+  private metricsAfterSeq = 0;
   private faceRoundTrips: number[] = [];
   private handRoundTrips: number[] = [];
   private watchdog: VisionWatchdog;
@@ -91,6 +95,8 @@ export class VisionWorkerClient {
     this.sessionId = sessionId;
     this.seq = 0;
     this.skipped = 0;
+    this.samplingEpoch = 0;
+    this.metricsAfterSeq = 0;
     this.faceRoundTrips = [];
     this.handRoundTrips = [];
     this.inFlight = false;
@@ -177,6 +183,18 @@ export class VisionWorkerClient {
     this.post({ type: "SET_QUALITY", sessionId: this.sessionId, quality });
   }
 
+  resetMetricsWindow(): void {
+    if (!this.worker || this.disposed) return;
+    this.samplingEpoch += 1;
+    this.metricsAfterSeq = this.seq;
+    this.skipped = 0;
+    this.faceRoundTrips = [];
+    this.handRoundTrips = [];
+    // This is ordered before the resumed pump's first frame. The epoch also
+    // rejects old metrics that were already in transit when capture stopped.
+    this.post({ type: "RESET_METRICS", sessionId: this.sessionId, samplingEpoch: this.samplingEpoch });
+  }
+
   get busy(): boolean {
     return this.inFlight || this.handInitializationPending;
   }
@@ -234,7 +252,9 @@ export class VisionWorkerClient {
           // A late READY can arrive after the idle timeout or after the user
           // disabled Hands while Worker initialization was serialized. Do not
           // silently re-enable a capability that is no longer requested.
-          this.handReady = acceptHandReady;
+          // Re-enabling a cached model can acknowledge READY again. A duplicate
+          // must not erase readiness merely because no load was pending.
+          this.handReady = this.handReady || acceptHandReady;
           this.handInitializationPending = false;
           if (acceptHandReady) this.callbacks.onReady(message.component, message.delegate);
         }
@@ -250,13 +270,16 @@ export class VisionWorkerClient {
           const receivedAtMs = performance.now();
           const normalized = { ...message.result, completedAtMs: receivedAtMs };
           const latency = Math.max(0, receivedAtMs - normalized.capturedAtMs);
-          const samples = normalized.taskRan === "face" ? this.faceRoundTrips : this.handRoundTrips;
-          samples.push(latency);
-          if (samples.length > 240) samples.shift();
+          if (normalized.seq > this.metricsAfterSeq) {
+            const samples = normalized.taskRan === "face" ? this.faceRoundTrips : this.handRoundTrips;
+            samples.push(latency);
+            if (samples.length > 240) samples.shift();
+          }
           this.callbacks.onResult(normalized);
         }
         break;
       case "PERF_METRICS":
+        if ((message.metrics.samplingEpoch ?? 0) !== this.samplingEpoch) break;
         this.callbacks.onMetrics({
           ...message.metrics,
           faceLatencyP95Ms: percentile95(this.faceRoundTrips),

@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import { execFileSync } from "node:child_process";
+import { setImmediate as flushPending } from "node:timers/promises";
 import { createMinimaxTutorialPlan } from "./minimax-client.mjs";
 
 function fixture(suffix = "") {
@@ -26,6 +29,13 @@ function validArguments() {
       : ["caption.show", "tts.speak", "gesture.next", "session.userConfirm"]
   }));
   return { title: "清透通勤妆", summary: "从公开证据整理的教程草稿。", modules, safety_notes: ["不适时停止。"], uncertainty_notes: [] };
+}
+
+function providerResponse(title = "清透通勤妆") {
+  return new Response(JSON.stringify({
+    status: "completed",
+    output: [{ type: "function_call", name: "compile_makeup_tutorial", arguments: JSON.stringify({ ...validArguments(), title }) }]
+  }), { status: 200, headers: { "content-type": "application/json" } });
 }
 
 describe("MiniMax constrained tutorial planner", () => {
@@ -128,6 +138,144 @@ describe("MiniMax constrained tutorial planner", () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     controller.abort(new Error("user cancelled"));
     await expect(pending).rejects.toThrow("user cancelled");
+  });
+
+  it("rejects an already-cancelled request without calling the provider or reserving budget", async () => {
+    const controller = new AbortController();
+    const reason = new Error("already cancelled");
+    controller.abort(reason);
+    const fetchMock = vi.fn(async () => providerResponse());
+    const options = { apiKey: "pre-abort-budget-key", fetchImpl: fetchMock, maxCallsPerHour: 1 };
+
+    await expect(createMinimaxTutorialPlan(fixture("pre-abort"), { ...options, signal: controller.signal })).rejects.toBe(reason);
+    const next = await createMinimaxTutorialPlan(fixture("after-pre-abort"), options);
+    expect(next.used).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors an already-cancelled signal even when the plan is cached", async () => {
+    const fetchMock = vi.fn(async () => providerResponse());
+    const options = { apiKey: "pre-abort-cache-key", fetchImpl: fetchMock };
+    const input = fixture("pre-abort-cache");
+    await createMinimaxTutorialPlan(input, options);
+    const controller = new AbortController();
+    const reason = new Error("cached request cancelled");
+    controller.abort(reason);
+
+    await expect(createMinimaxTutorialPlan(input, { ...options, signal: controller.signal })).rejects.toBe(reason);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("observes the provider rejection if cancellation happens before the consumer subscribes", () => {
+    // A separate Node process makes unhandled rejections observable without
+    // leaking them into Vitest's own process-level rejection handler.
+    const output = execFileSync(process.execPath, ["--input-type=module", "--eval", `
+      import { createMinimaxTutorialPlan } from './server/minimax-client.mjs';
+      const unhandled = [];
+      process.on('unhandledRejection', error => unhandled.push(error.message));
+      const controller = new AbortController();
+      const fetchImpl = (_url, init) => {
+        controller.abort(new Error('cancelled during fetch'));
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('provider rejected after cancellation')), { once: true });
+        });
+      };
+      const error = await createMinimaxTutorialPlan(${JSON.stringify({ ...fixture("subscribe-race"), image: undefined })}, {
+        apiKey: 'local-fixture', fetchImpl, signal: controller.signal
+      }).then(() => undefined, error => error.message);
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(JSON.stringify({ error, unhandled }));
+    `], { encoding: "utf8", timeout: 5_000 });
+    expect(JSON.parse(output)).toEqual({ error: "cancelled during fetch", unhandled: [] });
+  });
+
+  it("starts a fresh native HTTP request immediately after the last consumer cancels", async () => {
+    let arrivals = 0;
+    let signalArrival;
+    const firstArrival = new Promise((resolve) => { signalArrival = resolve; });
+    const body = await providerResponse().text();
+    const server = createServer((request, response) => {
+      request.resume();
+      arrivals += 1;
+      if (arrivals === 1) { signalArrival(); return; }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(body);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const fetchMock = vi.fn((_url, init) => fetch(`http://127.0.0.1:${server.address().port}`, init));
+    const options = { apiKey: "native-cancel-retry-key", fetchImpl: fetchMock };
+    const input = fixture("native-cancel-retry");
+    const controller = new AbortController();
+    try {
+      const first = createMinimaxTutorialPlan(input, { ...options, signal: controller.signal });
+      await firstArrival;
+      controller.abort(new Error("user cancelled"));
+      const cancelled = await first.catch((error) => error);
+      // Retry at the caller's first continuation, before assertion helpers
+      // add extra promise turns that could settle the abandoned HTTP request.
+      const retry = createMinimaxTutorialPlan(input, options);
+      expect(cancelled).toMatchObject({ message: "user cancelled" });
+      await expect(retry).resolves.toMatchObject({ used: true, cacheHit: false });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(arrivals).toBe(2);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it.each(["success", "failure"])("isolates a cancelled generation's late %s from a pending retry", async (outcome) => {
+    let releaseOld;
+    let releaseNew;
+    const oldGate = new Promise((resolve) => { releaseOld = resolve; });
+    const newGate = new Promise((resolve) => { releaseNew = resolve; });
+    const providerSignals = [];
+    const fetchMock = vi.fn(async (_url, init) => {
+      providerSignals.push(init.signal);
+      if (providerSignals.length === 1) {
+        await oldGate;
+        if (outcome === "failure") throw new Error("late cancelled failure");
+        return providerResponse("已取消的旧草稿");
+      }
+      await newGate;
+      return providerResponse("重新请求的草稿");
+    });
+    const options = { apiKey: `late-${outcome}-key`, fetchImpl: fetchMock };
+    const input = fixture(`late-${outcome}`);
+    const controller = new AbortController();
+    const first = createMinimaxTutorialPlan(input, { ...options, signal: controller.signal });
+    controller.abort(new Error("user cancelled"));
+    await expect(first).rejects.toThrow("user cancelled");
+    expect(providerSignals[0].aborted).toBe(true);
+    const retry = createMinimaxTutorialPlan(input, options).then((value) => value, (error) => ({ error }));
+    releaseOld();
+    await flushPending();
+    const sharedRetry = createMinimaxTutorialPlan(input, options);
+    releaseNew();
+    const [retried, shared] = await Promise.all([retry, sharedRetry]);
+
+    expect(retried).toMatchObject({ used: true, plan: { title: "重新请求的草稿" } });
+    expect(shared).toMatchObject({ used: true, sharedRequest: true, plan: { title: "重新请求的草稿" } });
+    expect(providerSignals[1].aborted).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(createMinimaxTutorialPlan(input, options)).resolves.toMatchObject({ cacheHit: true, plan: { title: "重新请求的草稿" } });
+  });
+
+  it("does not refund provider budget when a cancelled request is retried", async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async () => { await gate; return providerResponse(); });
+    const options = { apiKey: "cancel-retry-budget-key", fetchImpl: fetchMock, maxCallsPerHour: 1 };
+    const input = fixture("cancel-retry-budget");
+    const controller = new AbortController();
+    const first = createMinimaxTutorialPlan(input, { ...options, signal: controller.signal });
+    controller.abort(new Error("user cancelled"));
+    await expect(first).rejects.toThrow("user cancelled");
+    const retry = createMinimaxTutorialPlan(input, options);
+    release();
+
+    await expect(retry).resolves.toEqual({ used: false, reason: "MiniMax 测试额度已达到每小时 1 次上限。" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a shared provider request alive while another consumer is waiting", async () => {

@@ -8,6 +8,7 @@
     "dev:minimax": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\run-minimax-demo.ps1",
     "build": "tsc -b && vite build && node scripts/precompress-vision-assets.mjs",
     "build:share": "tsc -b && vite build --mode share && node scripts/precompress-vision-assets.mjs",
+    "build:release": "node scripts/verify-release-content.mjs && tsc -b && vite build --mode release && node scripts/precompress-vision-assets.mjs",
     "share:team": "npm run build:share && powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\serve-team.ps1",
     "diagnose:team": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\diagnose-team-network.ps1",
     "share:team:minimax": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\run-minimax-demo.ps1 -Share",
@@ -18,6 +19,7 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "perf:smoke": "npm run build:share && node scripts/perf-smoke.mjs",
+    "perf:ui": "npm run build:share && node scripts/perf-ui.mjs",
     "verify:inspiration": "npm run typecheck && vitest run src/domain/inspiration.test.ts server/inspiration-api.test.mjs server/inspiration-core.test.mjs server/minimax-client.test.mjs && npm run build",
     "typecheck": "tsc -b --pretty false",
     "verify:assets": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\verify-assets.ps1",
@@ -46,6 +48,6 @@
     "vitest": "4.1.10"
   },
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.14.0"
   }
 }
